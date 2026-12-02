@@ -1,4 +1,4 @@
-"""Live WebIQ policy for the workshop and the integrated demo."""
+"""Web IQ search and citation policy for the workshop and the integrated demo."""
 
 import json
 import re
@@ -30,7 +30,7 @@ def load_specs(profile, now, days):
     else:
         catalog = json.loads((DATA / "queries.json").read_text(encoding="utf-8"))
         if catalog.pop("executionMode", None) != "live":
-            raise ValueError("The demo query catalog must be live.")
+            raise ValueError("The demo query catalog must set executionMode to 'live'.")
         rows, minimum = catalog, 1
     if set(rows) != set(PROFILES[profile]):
         raise ValueError(f"Unexpected scenario coverage in the {profile} catalog.")
@@ -108,7 +108,7 @@ def search(scenario, spec, model, respond):
     output = response["output"]
     calls = [item for item in output if item.get("type") == "web_search_call" and item.get("status") == "completed"]
     if not calls:
-        raise ValueError("Foundry returned no completed web_search_call; not live evidence.")
+        raise ValueError("Foundry returned no completed web_search_call; the response cannot be used as evidence.")
 
     observed = datetime.now(timezone.utc).isoformat(timespec="seconds")
     cited = {}

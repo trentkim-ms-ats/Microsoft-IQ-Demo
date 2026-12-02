@@ -99,6 +99,25 @@ class WebIQTests(unittest.TestCase):
             self.assertEqual([r["status"] for r in saved["scenarios"]], ["failed", "succeeded"])
             self.assertIn("HTTP 403", (path / "briefing.md").read_text())
 
+    def test_workshop_retries_once_without_reusing_or_relaxing_rejected_citations(self):
+        invalid = response_with(
+            "https://status.stripe.com/bad-attempt", "https://www.paypal-status.com/bad-attempt",
+            "https://unapproved.example/rejected",
+        )
+        good = response_with("https://status.stripe.com/a", "https://paypal-status.com/b")
+        for second, status in ((good, "succeeded"), (invalid, "no-evidence")):
+            with self.subTest(status=status):
+                respond = Mock(side_effect=[invalid, second])
+                report = briefing.run("workshop", {"Q1": self.spec}, "deployment", respond, NOW)
+                result = report["scenarios"][0]
+                self.assertEqual(result["status"], status)
+                self.assertEqual(result["firstCitationAttempt"]["rejectedCitations"], 1)
+                self.assertEqual(respond.call_count, 2)
+                retry = respond.call_args.args[0]
+                self.assertIn("site:status.stripe.com", retry["input"])
+                self.assertEqual(retry["tools"][0]["filters"]["allowed_domains"], self.spec["allowedDomains"])
+                self.assertNotIn("bad-attempt", json.dumps(result))
+
     def test_all_profiles_run_public_searches_only_and_write_separate_briefings(self):
         def respond(body):
             self.assertEqual(body["tool_choice"], {"type": "web_search"})

@@ -1,4 +1,4 @@
-"""Run WebIQ live and write a review-ready Track3 briefing."""
+"""Run Web IQ searches and write a Track 3 briefing for review."""
 
 import argparse
 import json
@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
 
-from tools import live_demo, webiq
+from tools import env_config, live_demo, webiq
 from tools.azure_demo_auth import require_separate_identity
 
 
@@ -45,7 +45,22 @@ def respond_with_budget(respond, body):
 
 
 def run(profile, specs, model, respond, now):
-    results = [live_demo.collect_web_evidence(scenario, spec, model, respond) for scenario, spec in specs.items()]
+    results = []
+    for scenario, spec in specs.items():
+        result = live_demo.collect_web_evidence(scenario, spec, model, respond)
+        if profile == "workshop" and result["status"] == "no-evidence":
+            first = result
+            sites = " OR ".join(f"site:{host}" for host in spec["allowedDomains"])
+            retry_spec = spec | {"query": (
+                f"{spec['query']}\nRestrict every lookup to ({sites}). Cite only pages on those exact "
+                "hosts. If a date-specific notice is unavailable there, cite official background "
+                "pages from those hosts and say the event could not be verified."
+            )}
+            result = live_demo.collect_web_evidence(scenario, retry_spec, model, respond)
+            result["firstCitationAttempt"] = {
+                key: first[key] for key in ("responseId", "validCitations", "rejectedCitations")
+            }
+        results.append(result)
     return {
         "executionMode": "live",
         "profile": profile,
@@ -65,7 +80,7 @@ def save_report(report, output_dir, now):
     lines = [
         "# Track 3 — WebIQ", "",
         f"Profile: `{report['profile']}` | Status: `{report['status']}` | UTC: {report['startedAt']}", "",
-        "Live search results require review of the original sources before use. "
+        "Review the original sources before using these search results. "
         "This file does not establish an internal cause or authorize actions.", "",
     ]
     if report.get("preflightError"):
@@ -100,6 +115,7 @@ def main():
     parser.add_argument("--output-dir", type=Path, default=Path("outputs/track3"))
     args = parser.parse_args()
     try:
+        env_config.load_env()
         now = datetime.now(timezone.utc)
         profiles = tuple(webiq.PROFILES) if args.profile == "all" else (args.profile,)
         if args.scenario:

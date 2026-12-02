@@ -16,6 +16,11 @@ AZ_PROFILE = {"tenantId": TENANT, "id": SUBSCRIPTION, "user": {"name": ACCOUNT}}
 
 
 class TrackSequenceTests(unittest.TestCase):
+    def setUp(self):
+        load_env = patch.object(sequence.env_config, "load_env")
+        load_env.start()
+        self.addCleanup(load_env.stop)
+
     def test_pins_existing_login_and_runs_track4_after_track3_failure(self):
         def child(command, *, check):
             self.assertEqual(os.environ["IQ_AZURE_ACCOUNT"], ACCOUNT)

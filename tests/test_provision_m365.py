@@ -2,11 +2,14 @@ from contextlib import redirect_stderr, redirect_stdout
 from http.client import RemoteDisconnected
 from io import StringIO
 import json
+import sys
+import tempfile
+import types
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from tools import provision_m365, publish_m365
+from tools import m365_auth, provision_m365, publish_m365, verify_m365
 
 
 class ProvisionM365Tests(unittest.TestCase):
@@ -15,7 +18,7 @@ class ProvisionM365Tests(unittest.TestCase):
             "tenantId": "demo-tenant",
             "publisherUpn": "publisher@example.com",
             "restrictedUpn": "restricted@example.com",
-            "teamDisplayName": "IQ Workshop Live Demo",
+            "teamDisplayName": "IQ Workshop Demo",
         }
 
     def test_plan_limits_restricted_user_to_participant_scope(self):
@@ -29,6 +32,47 @@ class ProvisionM365Tests(unittest.TestCase):
             provision_m365.RESTRICTED_CHANNELS,
         )
         self.assertFalse(plan["userAccountsAndLicensesCreated"])
+
+    def test_publisher_sso_does_not_retry_with_an_interactive_consent_prompt(self):
+        app = Mock()
+        app.acquire_token_interactive.return_value = {"error": "consent_required"}
+        msal = types.ModuleType("msal")
+        msal.PublicClientApplication = Mock(return_value=app)
+        exceptions = types.ModuleType("msal.exceptions")
+        exceptions.MsalError = type("MsalError", (Exception,), {})
+        oauth = types.ModuleType("msal.oauth2cli.oauth2")
+        oauth.BrowserInteractionTimeoutError = type("BrowserInteractionTimeoutError", (Exception,), {})
+        config = self.config | {"tenantId": "00000000-0000-0000-0000-000000000001"}
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.dict(sys.modules, {"msal": msal, "msal.exceptions": exceptions, "msal.oauth2cli.oauth2": oauth}),
+            redirect_stderr(StringIO()),
+        ):
+            state = Path(directory) / "app.json"
+            state.write_text(json.dumps(config | {"clientId": "00000000-0000-0000-0000-000000000002"}))
+            with self.assertRaisesRegex(provision_m365.LiveServiceError, "consent_required"):
+                m365_auth.publisher_token(config, {"User.Read"}, interactive=True, existing_consent=True, app_state=state)
+        app.acquire_token_interactive.assert_called_once()
+        self.assertEqual(app.acquire_token_interactive.call_args.kwargs["prompt"], "none")
+
+    def test_verifier_retries_index_lag_without_repeating_publication(self):
+        indexing = {"Q1": {name: {"status": "no-evidence"} for name in ("SharePoint", "OneDrive", "Outlook")}}
+        indexed = {"Q1": indexing["Q1"] | {"SharePoint": {"status": "matched"}}}
+        with (
+            patch.object(verify_m365, "publisher_profile"),
+            patch.object(verify_m365, "_read_documents", return_value=({}, {"SharePoint": {"doc"}, "OneDrive": set()})) as read,
+            patch.object(verify_m365, "_read_outlook", return_value=set()),
+            patch.object(verify_m365, "_read_teams", return_value=({}, {})),
+            patch.object(verify_m365, "_search_scenarios", side_effect=[indexing, indexed]) as search,
+            patch.object(verify_m365.time, "sleep"),
+            patch.object(publish_m365, "_publish_with_lock") as publish,
+        ):
+            report = verify_m365.verify(self.config, [], {"items": {}}, "approved-token", wait_for_index=True)
+        self.assertTrue(report["graphSearchSmokePassed"])
+        self.assertEqual(report["scenarios"], indexed)
+        self.assertEqual(search.call_count, 2)
+        read.assert_called_once()
+        publish.assert_not_called()
 
     def test_publisher_only_plan_does_not_grant_restricted_access(self):
         config = {key: value for key, value in self.config.items() if key != "restrictedUpn"}
@@ -111,6 +155,15 @@ class ProvisionM365Tests(unittest.TestCase):
             with self.assertRaisesRegex(provision_m365.LiveServiceError, "disconnected during POST"):
                 provision_m365._request(url, method="POST", body={})
             open_url.assert_called_once()
+
+    def test_graph_requests_use_demo_trust_for_provisioning_and_publishing(self):
+        for module in (provision_m365, publish_m365):
+            with self.subTest(module=module.__name__), \
+                    patch.object(module, "create_https_context") as context, \
+                    patch.object(module.urllib.request, "urlopen") as open_url:
+                open_url.return_value.__enter__.return_value.read.return_value = b'{"value":[]}'
+                module._request(f"{module.GRAPH_API}/me")
+                self.assertIs(open_url.call_args.kwargs["context"], context.return_value)
 
     def test_shared_channel_async_target_uses_canonical_channel_id(self):
         operation = f"{provision_m365.GRAPH_API}/teams/team-id/operations/operation-id"

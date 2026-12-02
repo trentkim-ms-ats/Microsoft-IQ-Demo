@@ -1,6 +1,8 @@
 # Track1 Ontology 자동 생성 안내 (Preview)
 
-이 안내와 `create_ontology_fabric.py`는 원본 워크숍의 CSV 14개를 사용해 Fabric의 generation-2 Ontology를 REST API로 생성하는 재사용 절차입니다. `IQ_Workshop_Ontology_AutoCreate.ipynb`는 Fabric에서 스크립트를 실행하는 설정 Notebook입니다. Fabric Ontology 및 일부 API는 Preview이므로 API 형식과 기능이 변경될 수 있습니다.
+**한국어** · [English](ONTOLOGY_AUTO_CREATE.en.md)
+
+이 안내와 `create_ontology_fabric.py`는 원본 워크숍의 CSV 14개를 사용해 Fabric의 generation-2 Ontology를 REST API로 생성하는 재사용 절차입니다. [한국어 설정 Notebook](IQ_Workshop_Ontology_AutoCreate.ipynb)은 Fabric에서 스크립트를 실행합니다. Fabric Ontology 및 일부 API는 Preview이므로 API 형식과 기능이 변경될 수 있습니다.
 
 `model.tmdl`의 `ref namespace`, `ref table`, `ref entity` 선언은 TMDL 문서의 최상위 참조 항목으로 생성하며 `model Model` 아래에 들여쓰지 않습니다. 들여쓰면 Fabric 파서가 참조를 `model` 객체의 유효하지 않은 내부 항목으로 해석해 `Unexpected line type: ReferenceObject` 오류를 반환합니다.
 
@@ -36,11 +38,11 @@
 1. Ontology Preview가 지원되는 Fabric 용량의 Workspace를 준비하고, 실행 계정에 해당 Workspace의 **Contributor** 권한을 부여합니다.
 2. 테넌트 설정 **Users can create ontology (preview) items**와 **Users can create Fabric items**를 켭니다. 이 설정은 Fabric 관리자가 **OneLake catalog → Govern → Configurations → Tenant settings**에서 확인합니다.
 3. Workspace에 `IQ_Workshop_Lakehouse`와 `workshop_` 접두사의 14개 원본 Delta 테이블을 준비합니다. 생성 Notebook에는 해당 Lakehouse를 기본 Lakehouse로 연결합니다.
-5. Fabric REST API 호출에 실행 사용자의 권한이 필요합니다. Notebook은 `notebookutils.credentials.getToken("pbi")`를 사용하고 토큰을 출력하거나 파일에 저장하지 않습니다.
+4. Fabric REST API 호출에 실행 사용자의 권한이 필요합니다. Notebook은 `notebookutils.credentials.getToken("pbi")`를 사용하고 토큰을 출력하거나 파일에 저장하지 않습니다.
 
 ## Fabric에서 실행
 
-전체 절차는 [Track1 자동 실행 안내](README.md#complete-track1-automatically)의 `python3 track1/run_track1.py ... --apply` 명령으로 실행할 수 있습니다. 이 명령은 Notebook과 버전된 런타임 모듈을 게시하고, Fabric job API로 `IQ_Workshop_Track1_KO`를 실행합니다. Notebook은 원본·Q1~Q5를 검증한 다음 표준화 backing 테이블과 OneLake 직접 바인딩 Ontology를 생성·갱신하고, API `getDefinition`을 읽어 Lakehouse binding 14개와 표준 속성 27개를 확인합니다. 마지막으로 연결된 GraphModel 정의를 REST API로 구성하고 materialize job을 실행한 뒤, queryable graph type과 노드/관계 쿼리를 검증합니다.
+전체 절차는 [Track1 자동 실행 안내](README.md#complete-track1-automatically)의 `python3 -m tools.run_demo setup fabric --apply` 명령으로 실행할 수 있습니다. 이 명령은 `.env`의 테넌트를 확인받은 뒤 Notebook과 버전된 런타임 모듈을 게시하고 Fabric job API로 `IQ_Workshop_Track1_KO`를 실행합니다. Notebook은 원본·Q1~Q5를 검증한 다음 표준화 backing 테이블과 OneLake 직접 바인딩 Ontology를 생성·갱신하고, API `getDefinition`을 읽어 Lakehouse binding 14개와 표준 속성 27개를 확인합니다. 마지막으로 연결된 GraphModel 정의를 REST API로 구성하고 materialize job을 실행한 뒤, queryable graph type과 노드/관계 쿼리를 검증합니다.
 
 `IQ_Workshop_Ontology_AutoCreate`는 별도 진단용 Notebook으로 남아 있으며 기본값은 dry-run입니다. 이를 수동 실행할 때에는 기존 동작처럼 `APPLY`와 `UPDATE_EXISTING`을 의도에 맞게 설정하세요.
 
@@ -76,5 +78,5 @@ python3 -m py_compile track1/deploy_fabric.py
 - [GraphModel public definition](https://learn.microsoft.com/en-us/rest/api/fabric/articles/item-management/definitions/graph-model-definition) — 그래프 데이터 원본, 노드, 관계 정의
 - [GraphModel update definition](https://learn.microsoft.com/en-us/rest/api/fabric/graphmodel/items/update-graph-model-definition) — projection 설정
 - [Graph refresh job](https://learn.microsoft.com/en-us/rest/api/fabric/graphmodel/background-jobs/run-on-demand-refresh-graph) — materialize/refresh
-- [Graph query API](https://learn.microsoft.com/en-us/rest/api/fabric/graphmodel/items/execute-query(beta)) — 완료 후 GQL 검증
+- [Graph query API](https://learn.microsoft.com/en-us/rest/api/fabric/graphmodel/items/execute-query%28beta%29) — 완료 후 GQL 검증
 - [Graph limitations](https://learn.microsoft.com/en-us/fabric/graph/limitations) — 지원 데이터 형식

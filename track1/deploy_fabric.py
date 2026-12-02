@@ -19,12 +19,14 @@ if str(REPOSITORY_ROOT) not in sys.path:
     sys.path.insert(0, str(REPOSITORY_ROOT))
 
 from track1 import upload_fabric_notebooks, workshop
-from tools.azure_demo_auth import separate_identity
+from tools import env_config
+from tools.azure_demo_auth import require_separate_identity, separate_identity
+from tools.demo_tls import create_https_context
 
 FABRIC_API = "https://api.fabric.microsoft.com/v1"
 ONELAKE_VERSION = "2021-06-08"
 UPLOAD_CHUNK_SIZE = 4 * 1024 * 1024
-LAKEHOUSE_NAME = "IQ_Workshop_Lakehouse"
+LAKEHOUSE_NAME = env_config.DEFAULT_LAKEHOUSE_NAME
 WORKSPACE_DESCRIPTION = "FabricIQ Track1 workshop demo environment"
 LAKEHOUSE_DESCRIPTION = "Track1 workshop sample data and Ontology helper scripts"
 TRACK1_FILES = (
@@ -234,7 +236,7 @@ def _storage_request(
     try:
         with urllib.request.urlopen(
             request,
-            context=upload_fabric_notebooks._ssl_context(),
+            context=create_https_context(),
             timeout=120,
         ) as response:
             return response.status, response.read(), response.headers
@@ -502,16 +504,16 @@ def deploy(
         "files": uploaded_files,
         "notebooks": notebooks,
         "next_step": (
-            "Run track1/run_track1.py --workspace-id <id> --lakehouse-id <id> --apply "
-            "to execute the end-to-end Track1 Notebook."
+            "For the workspace configured in .env, use `python3 -m tools.run_demo setup fabric` "
+            "to plan the end-to-end Track 1 run. For an explicit target, see `python3 track1/run_track1.py --help`."
         ),
     }
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    target = parser.add_mutually_exclusive_group(required=True)
-    target.add_argument("--workspace-id", help="Reuse an existing Fabric workspace ID.")
+    target = parser.add_mutually_exclusive_group()
+    target.add_argument("--workspace-id", help="Reuse a Fabric workspace ID (default: FABRIC_WORKSPACE_ID).")
     target.add_argument("--workspace-name", help="Find or create a named workspace.")
     parser.add_argument(
         "--create-workspace",
@@ -522,7 +524,10 @@ def main() -> int:
         "--capacity-id",
         help="Fabric capacity ID; required when creating a workspace.",
     )
-    parser.add_argument("--lakehouse-name", default=LAKEHOUSE_NAME)
+    parser.add_argument(
+        "--lakehouse-name",
+        help=f"Lakehouse name (default: FABRIC_LAKEHOUSE_NAME for the configured workspace, or {LAKEHOUSE_NAME}).",
+    )
     parser.add_argument(
         "--apply",
         action="store_true",
@@ -540,12 +545,25 @@ def main() -> int:
     )
     args = parser.parse_args()
     try:
+        env_config.load_env()
+        workspace_id, lakehouse_name = args.workspace_id, args.lakehouse_name
+        expected_lakehouse_id = None
+        if workspace_id is None and args.workspace_name is None:
+            if args.create_workspace:
+                parser.error("--create-workspace requires --workspace-name.")
+            workspace_id = os.environ.get("FABRIC_WORKSPACE_ID", "").strip()
+            if not workspace_id:
+                parser.error("Set FABRIC_WORKSPACE_ID in .env or pass --workspace-id or --workspace-name.")
+            require_separate_identity()
+            lakehouse_name = lakehouse_name or os.environ.get("FABRIC_LAKEHOUSE_NAME", "").strip()
+            expected_lakehouse_id = os.environ.get("FABRIC_LAKEHOUSE_ID", "").strip() or None
         result = deploy(
-            workspace_id=args.workspace_id,
+            workspace_id=workspace_id,
             workspace_name=args.workspace_name,
             create_workspace=args.create_workspace,
             capacity_id=args.capacity_id,
-            lakehouse_name=args.lakehouse_name,
+            lakehouse_name=lakehouse_name or LAKEHOUSE_NAME,
+            expected_lakehouse_id=expected_lakehouse_id,
             apply=args.apply,
             update_existing_notebooks=args.update_existing_notebooks,
             replace_existing_runtime_files=args.replace_existing_runtime_files,

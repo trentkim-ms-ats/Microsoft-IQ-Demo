@@ -1,4 +1,4 @@
-"""Run the independent live Track 3 and Track 4 commands in order using the existing demo login."""
+"""Run the standalone Track 3 and Track 4 commands in order using the existing demo login."""
 
 import argparse
 import os
@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 from uuid import UUID
 
-from tools import azure_demo_auth as auth
+from tools import azure_demo_auth as auth, env_config
 
 
 def bind_selected_login():
@@ -45,8 +45,9 @@ def main():
     )
     args = parser.parse_args()
     try:
+        env_config.load_env()
         bind_selected_login()
-    except (auth.AzureContextError, OSError) as error:
+    except (auth.AzureContextError, env_config.EnvConfigError, OSError) as error:
         print(f"Track 3 and Track 4 setup blocked: {error}", file=sys.stderr)
         return 1
 

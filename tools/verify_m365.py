@@ -1,10 +1,11 @@
-"""Verify Track2 publication receipts and Q1-Q5 against live Microsoft 365 without writing."""
+"""Verify Track 2 publication receipts and Q1-Q5 against Microsoft 365 without writing."""
 
 import argparse
 import html
 import json
 import re
 import sys
+import time
 from collections import defaultdict
 from pathlib import Path
 from urllib.parse import quote, urlencode
@@ -171,7 +172,7 @@ def _search_scenarios(roots, document_ids, subjects, threads, token):
             else:
                 paths = roots.get(source, [])
                 if not paths:
-                    sources[source] = {"status": "failed", "error": "No live demo folder URL."}
+                    sources[source] = {"status": "failed", "error": "No configured demo folder URL."}
                     continue
                 restriction = " OR ".join(f'path:"{path}"' for path in paths)
                 entity, field, verified = "driveItem", "id", document_ids.get(source, set())
@@ -193,25 +194,40 @@ def _search_scenarios(roots, document_ids, subjects, threads, token):
     return results
 
 
-def verify(config, items, state, token):
-    publisher_profile(config, token, READ_SCOPES)
-    receipts = state["items"]
-    failures = {
+def receipt_failures(items, receipts):
+    return {
         item["id"]: "Missing completed, source-matched publication receipt."
         for item in items if (
             not receipts.get(item["id"], {}).get("completed")
             or receipts[item["id"]].get("source") != item["source"]
         )
     }
-    roots, document_ids = _read_documents(config, items, receipts, token, failures)
-    subjects = _read_outlook(items, receipts, token, failures)
-    channels, threads = _read_teams(config, receipts, token, failures)
-    scenarios = _search_scenarios(roots, document_ids, subjects, threads, token)
-    search_ok = all(
+
+
+def _search_passed(scenarios):
+    return all(
         all(sources[name]["status"] != "failed" for name in ("SharePoint", "OneDrive", "Outlook"))
         and any(sources[name]["status"] == "matched" for name in ("SharePoint", "OneDrive", "Outlook"))
         for sources in scenarios.values()
     )
+
+
+def verify(config, items, state, token, *, wait_for_index=False):
+    publisher_profile(config, token, READ_SCOPES)
+    receipts = state["items"]
+    failures = receipt_failures(items, receipts)
+    roots, document_ids = _read_documents(config, items, receipts, token, failures)
+    subjects = _read_outlook(items, receipts, token, failures)
+    channels, threads = _read_teams(config, receipts, token, failures)
+    scenarios = _search_scenarios(roots, document_ids, subjects, threads, token)
+    if wait_for_index and not failures:
+        for _ in range(3):
+            if _search_passed(scenarios) or any(
+                source["status"] == "failed" for sources in scenarios.values() for source in sources.values()
+            ):
+                break
+            time.sleep(30)
+            scenarios = _search_scenarios(roots, document_ids, subjects, threads, token)
     return {
         "executionMode": "live-read-only",
         "publicationVerified": not failures,
@@ -224,7 +240,7 @@ def verify(config, items, state, token):
             "TeamsMessages": sum(map(len, threads.values())),
         },
         "failures": failures,
-        "graphSearchSmokePassed": search_ok,
+        "graphSearchSmokePassed": _search_passed(scenarios),
         "scenarios": scenarios,
         "teamsMicrosoftSearch": "not-tested (direct channel reads do not test the Microsoft Search index)",
         "restrictedAccess": "not-tested",
@@ -234,7 +250,8 @@ def verify(config, items, state, token):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=provision.PUBLISH_CONFIG_PATH)
-    parser.add_argument("--interactive", action="store_true", help="Sign in through IQ Workshop Provisioner.")
+    parser.add_argument("--interactive", action="store_true", help="Use an existing publisher browser session without a consent prompt.")
+    parser.add_argument("--wait-for-index", action="store_true", help="Briefly poll search evidence after a new publication.")
     args = parser.parse_args()
     try:
         config = json.loads(args.config.read_text(encoding="utf-8"))
@@ -244,8 +261,8 @@ def main():
         if not state["items"]:
             raise LiveServiceError("No publication receipts were found; verify after publishing.")
         publisher._validate_state_context(config, state, allow_legacy=True)
-        token = publisher_token(config, READ_SCOPES, interactive=args.interactive)
-        result = verify(config, items, state, token)
+        token = publisher_token(config, READ_SCOPES, interactive=args.interactive, existing_consent=True)
+        result = verify(config, items, state, token, wait_for_index=args.wait_for_index)
         print(json.dumps(result, ensure_ascii=False, indent=2), flush=True)
         return 0 if result["publicationVerified"] and result["graphSearchSmokePassed"] else 1
     except (OSError, json.JSONDecodeError, KeyError, LiveServiceError) as error:
