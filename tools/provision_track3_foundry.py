@@ -19,6 +19,9 @@ TAG_VALUE = "webiq"
 INFERENCE_ROLE = "5e0bd9bd-7b93-4f28-af87-19fc36ad61bd"  # Cognitive Services OpenAI User
 SKU = "GlobalStandard"
 CONFIG_PATH = Path("track3/foundry.provisioned.local.json")
+DEFAULT_MODEL = "gpt-5.6-sol"
+DEFAULT_VERSION = "2026-07-09"
+DEFAULT_CAPACITY = 400
 
 
 @dataclass(frozen=True)
@@ -117,6 +120,16 @@ def verify_account(target):
         raise ValueError(f"The Foundry account does not match this {target.track} stack; no updates were made to it.")
 
 
+def verify_deployment(target):
+    deployed = wait_ready(target, target.deployment_id)
+    expected = {"format": "OpenAI", "name": target.model, "version": target.version}
+    actual = deployed["properties"]["model"]
+    if any(actual.get(key) != value for key, value in expected.items()) or (
+        deployed["sku"]["name"], deployed["sku"]["capacity"]
+    ) != (SKU, target.capacity):
+        raise ValueError("The existing deployment does not match the requested model, version, SKU, or capacity.")
+
+
 def ensure_inference_role(target, principal):
     scope = target.account_id
     scoped = ("--scope", scope)
@@ -194,13 +207,17 @@ def provision(target, identity):
             "sku": {"name": SKU, "capacity": target.capacity},
             "properties": {"model": model, "versionUpgradeOption": "NoAutoUpgrade"},
         })
-    deployed = wait_ready(target, target.deployment_id)
-    actual_model = deployed["properties"]["model"]
-    if any(actual_model.get(key) != value for key, value in model.items()) or (
-        deployed["sku"]["name"], deployed["sku"]["capacity"]
-    ) != (SKU, target.capacity):
-        raise ValueError("The existing deployment does not match the requested model, version, SKU, or capacity.")
+    verify_deployment(target)
     ensure_inference_role(target, principal)
+
+
+def validate_request(account, group, location, model, version, capacity):
+    if (
+        any(not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,61}[a-z0-9]", value) for value in (account, group, location))
+        or any(not re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,61}[a-z0-9]", value) for value in (model, version))
+        or capacity < 1
+    ):
+        raise ValueError("Use lowercase names, a valid model and version, and a positive capacity.")
 
 
 def main():
@@ -209,17 +226,15 @@ def main():
     parser.add_argument("--resource-group", required=True)
     parser.add_argument("--account", required=True, help="Globally unique Foundry account and custom subdomain.")
     parser.add_argument("--location", required=True)
-    parser.add_argument("--model", default="gpt-5.6-sol")
-    parser.add_argument("--model-version", default="2026-07-09")
-    parser.add_argument("--capacity", type=int, default=400, help="GlobalStandard deployment capacity units.")
+    parser.add_argument("--model", default=DEFAULT_MODEL)
+    parser.add_argument("--model-version", default=DEFAULT_VERSION)
+    parser.add_argument("--capacity", type=int, default=DEFAULT_CAPACITY, help="GlobalStandard deployment capacity units.")
     parser.add_argument("--apply", action="store_true", help="Create resources and grant the signed-in user inference access.")
     args = parser.parse_args()
-    if any(not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,61}[a-z0-9]", value) for value in (
-        args.account, args.resource_group, args.location,
-    )) or any(not re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,61}[a-z0-9]", value) for value in (
-        args.model, args.model_version,
-    )) or args.capacity < 1:
-        parser.error("Use lowercase names, a valid model and version, and a positive capacity.")
+    try:
+        validate_request(args.account, args.resource_group, args.location, args.model, args.model_version, args.capacity)
+    except ValueError as error:
+        parser.error(str(error))
     target = Target(str(args.subscription), args.resource_group, args.account, args.location,
                     args.model, args.model_version, args.capacity)
     result = {

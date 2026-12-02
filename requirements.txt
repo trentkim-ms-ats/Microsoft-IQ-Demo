@@ -1,3 +1,4 @@
 azure-identity>=1.19
+certifi
 msal>=1.31
 mssql-python>=1.18

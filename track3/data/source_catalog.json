@@ -12,7 +12,7 @@
     },
     "Q2": {
       "topic": "미국 기상·운송 공지",
-      "query": "Find official US weather or aviation disruption notices within {period}, and report the affected area and time only if verified. Cite NOAA/NWS and FAA sources. If none can be verified for the window, cite the official alert or operating-status resources and say the event check was inconclusive.",
+      "query": "Check for US weather alerts or aviation disruptions within {period}. Search for source pages only on www.weather.gov, weather.gov, api.weather.gov, or nasstatus.faa.gov, not other NOAA, FAA, or forecast-provider hosts. Report affected areas and times only if verified. If no dated notice can be verified, cite at least two distinct official alert or operating-status reference pages from those hosts and mark the event check inconclusive.",
       "allowedDomains": ["api.weather.gov", "weather.gov", "www.weather.gov", "nasstatus.faa.gov"],
       "scope": "US only; UTC search window. No shipment geography is assumed.",
       "boundary": "워크샵 주문에는 실제 배송 지역이나 경로가 없으므로 미국 공지를 개별 배송 지연의 원인으로 해석하지 않습니다."

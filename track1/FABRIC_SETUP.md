@@ -1,5 +1,7 @@
 # Track1 Fabric 환경 자동 구성
 
+**한국어** · [English](FABRIC_SETUP.en.md)
+
 `deploy_fabric.py`는 Track1 실행에 필요한 Fabric 리소스와 파일을 한 번에 준비합니다. 기본 실행은 읽기 전용 dry run입니다. 실제 변경은 `--apply`를 지정한 경우에만 수행합니다.
 
 ## 구성 범위
@@ -18,7 +20,7 @@
 ## 사전 조건
 
 - Python 3.10 이상 및 Azure CLI가 설치되어 있어야 합니다.
-- `az login`으로 Fabric 접근 권한이 있는 사용자 계정에 로그인합니다.
+- `python3 -m tools.run_demo login azure`로 `.env`에 설정된 Fabric 데모 계정으로 로그인합니다.
 - 기존 Workspace를 쓸 경우 실행자에게 해당 Workspace Contributor 권한이 필요합니다.
 - 새 Workspace를 만들 경우 Fabric 관리자가 Workspace 생성을 허용해야 하며 `--capacity-id`에 지정한 capacity에 대한 권한도 필요합니다. 새 Workspace는 지원되는 Fabric capacity에 할당해야 합니다.
 - OneLake 업로드에는 Fabric API용 토큰과 Storage audience 토큰이 필요합니다. 스크립트가 Azure CLI에서 각각 가져오며 토큰 값을 출력하거나 파일에 저장하지 않습니다.
@@ -26,48 +28,20 @@
 
 ## 실행
 
-먼저 기존 Workspace를 지정해 실제 대상 및 실행 계획을 조회합니다.
+전체 데모를 구성하려면 아래 [전체 Track 1 자동 실행](#전체-track1-자동-실행)을 사용하세요. Notebook을 실행하지 않고 리소스와 파일만 배포하려면 다음 명령으로 계획을 검토한 뒤 적용합니다. 대상과 로그인은 `.env`에서 읽습니다.
 
 ```bash
-az login
-python3 track1/deploy_fabric.py --workspace-id <workspace-id>
+python3 track1/deploy_fabric.py
+python3 track1/deploy_fabric.py --apply
 ```
 
-실제 구성은 계획을 검토한 뒤 `--apply`로 실행합니다.
+다른 기존 작업 영역을 명시적으로 선택하려면 `--workspace-id` 또는 `--workspace-name`을 사용합니다. 새 작업 영역을 만들 때만 승인된 `--workspace-name`, `--capacity-id`와 `--create-workspace`가 필요합니다. 명시적으로 다른 작업 영역을 선택할 때는 `.env`의 Lakehouse 설정을 사용하지 않습니다. 이름을 변경하려면 `--lakehouse-name`을 지정하세요. 계획을 검토한 뒤에만 `--apply`를 추가합니다.
+
+Notebook만 게시하려면 `.env`에 기존 `FABRIC_WORKSPACE_ID`와 `FABRIC_LAKEHOUSE_ID`를 설정합니다. `FABRIC_LAKEHOUSE_NAME`이 비어 있으면 `IQ_Workshop_Lakehouse`를 사용합니다. 이 Lakehouse가 두 Notebook의 기본값이 됩니다.
 
 ```bash
-python3 track1/deploy_fabric.py --workspace-id <workspace-id> --apply
-```
-
-새 Workspace를 만들 때에는 고유한 이름과 Fabric capacity ID를 지정합니다.
-
-```bash
-python3 track1/deploy_fabric.py \
-  --workspace-name IQ_Workshop_Track1 \
-  --create-workspace \
-  --capacity-id <capacity-id>
-```
-
-위 명령은 dry run입니다. 출력이 맞는지 확인한 뒤 `--apply`를 추가합니다.
-
-```bash
-python3 track1/deploy_fabric.py \
-  --workspace-name IQ_Workshop_Track1 \
-  --create-workspace \
-  --capacity-id <capacity-id> \
-  --apply
-```
-
-`--workspace-name`만 쓰면 같은 이름의 기존 Workspace를 찾고, 없으면 중단합니다. 이름으로 새 Workspace를 만드는 작업은 `--create-workspace`를 명시해야 합니다. `--lakehouse-name`으로 Lakehouse 이름을 바꿀 수 있으며 기본값은 `IQ_Workshop_Lakehouse`입니다.
-
-Notebook만 따로 게시하려면 통합 스크립트 대신 다음 명령을 사용할 수 있습니다. 지정한 Lakehouse ID와 이름이 두 Notebook의 기본값으로 설정됩니다.
-
-```bash
-python3 track1/upload_fabric_notebooks.py \
-  --workspace-id <workspace-id> \
-  --lakehouse-id <lakehouse-id> \
-  --lakehouse-name IQ_Workshop_Lakehouse \
-  --apply
+python3 track1/upload_fabric_notebooks.py
+python3 track1/upload_fabric_notebooks.py --apply
 ```
 
 ## 안전 동작과 재실행
@@ -80,17 +54,16 @@ python3 track1/upload_fabric_notebooks.py \
 
 ## 전체 Track1 자동 실행
 
-아래 명령은 Notebook과 런타임 파일을 배포·갱신하고 Fabric on-demand Notebook job API로 전체 파이프라인을 실행한 뒤 완료까지 대기합니다.
+아래 명령은 `.env`에서 기존 작업 영역과 Lakehouse 설정을 읽습니다. 계획을 검토하고 표시된 테넌트를 승인하면 Notebook과 런타임 파일을 배포·갱신하고 Fabric on-demand Notebook job API로 전체 파이프라인을 실행한 뒤 완료까지 대기합니다.
 
 ```bash
-python3 track1/run_track1.py \
-  --workspace-id <workspace-id> \
-  --apply
+python3 -m tools.run_demo setup fabric
+python3 -m tools.run_demo setup fabric --apply
 ```
 
 실행은 원본 CSV의 해시/행 수를 검증하고, 기존 `workshop_` 테이블을 보존하면서 Q1~Q5를 실행합니다. 성공하면 변환 규칙을 적용한 새 `_ontology_v4` backing 테이블을 추가하고 `IQ_Workshop_Track1_Ontology` 전체 정의를 저장소 정의로 갱신합니다. Decimal 표준 컬럼은 Ontology 속성과 정밀도/소수점 자릿수를 맞추도록 `decimal(38,6)`으로 저장합니다. 따라서 Ontology에 수동으로 추가한 정의가 있다면 먼저 백업하세요. 기존 원본 테이블과 이전 `_ontology` 테이블은 덮어쓰거나 삭제하지 않습니다. 자동 실행은 OneLake의 두 명시적 런타임 파일(`standardization.py`, `create_ontology_fabric_v2.py`)과 해당 Notebook 정의만 갱신합니다. `--apply`가 없으면 dry-run만 수행합니다. 실행 계정에는 Notebook 실행과 대상 Workspace/Lakehouse 및 Ontology 쓰기 권한이 필요합니다.
 
-`--lakehouse-id <lakehouse-id>`를 추가하면 지정한 이름의 Lakehouse가 해당 ID와 일치하지 않을 때 파일 업로드나 Notebook 교체 전에 중단합니다. 마지막 단계는 연결된 GraphModel을 구성·refresh하고 그래프 타입과 두 GQL 스모크 쿼리를 확인합니다. 이미 구성된 그래프를 변경 없이 검사하려면 [읽기 전용 검증 명령](README.md#complete-track1-automatically)을 사용하세요.
+`.env`에 `FABRIC_LAKEHOUSE_ID`가 지정되어 있으면 이름으로 찾은 Lakehouse가 해당 ID와 일치하는지 파일 업로드 전에 확인합니다. 마지막 단계는 연결된 GraphModel을 구성·refresh하고 그래프 타입과 두 GQL 스모크 쿼리를 확인합니다. 이미 구성된 그래프를 변경 없이 검사하려면 `python3 -m tools.verify_fabric`을 사용하세요.
 
 ## 구성 스크립트
 

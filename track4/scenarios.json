@@ -1,27 +1,32 @@
 {
   "Q1": {
-    "question": "캠페인별 주문 결제 승인율은 어떠하며 어떤 업무 근거가 이를 설명하거나 제한하는가?",
+    "question": "캠페인에 귀속된 주문 중 결제 성공 기록이 있는 주문의 비율은 어떠하며, 재시도와 결측에 관한 업무 근거는 무엇인가?",
+    "ontologyQuery": "캠페인과 연결된 주문 및 해당 주문의 결제 상태를 예시와 함께 보여주세요.",
     "workSearchTerms": ["SummerPush", "RetrySuccess", "PAY00019", "AeroPhone X"],
-    "limitations": "방문자 수가 없어 방문 전환율을 계산하지 않습니다. RetrySuccess는 상태와 재시도 여부가 섞인 비표준 값이고 원인 확정은 공개 검색만으로 할 수 없습니다."
+    "limitations": "분모는 유효한 캠페인 귀속 주문이며 결측·미확인 결제도 포함합니다. Success 또는 RetrySuccess가 한 번이라도 있으면 성공으로 집계하므로 최초 시도 승인율이나 재시도 성공률이 아닙니다. 방문 전환율과 개별 결제 실패 원인은 알 수 없습니다."
   },
   "Q2": {
-    "question": "배송 지연 그룹과 그 외 주문의 반품·불만 비율은 어떻게 다른가?",
+    "question": "배송 기록이 있는 주문 중 지연된 주문과 그 외 주문의 반품·불만 접수 비율은 어떻게 다른가?",
+    "ontologyQuery": "배송과 연결된 주문, 해당 주문의 반품과 고객 문의를 예시와 함께 보여주세요.",
     "workSearchTerms": ["Delayed", "LateDelivery", "AeroPhone X", "NoTrackingUpdate"],
-    "limitations": "InTransit는 지연으로 보지 않으며 결과는 합성 워크샵 데이터의 관찰 비교이지 인과관계가 아닙니다. 공개 출처는 개별 주문의 배송 경로를 입증하지 않습니다."
+    "limitations": "배송 기록이 없는 주문은 제외합니다. InTransit는 지연으로 보지 않으며 불만은 Complaint 유형 티켓이 하나 이상인 주문을 뜻합니다. GQL은 배송과 반품의 예시이지 불만이나 집계의 증거가 아닙니다. 관찰 비교는 인과관계를 증명하지 않습니다."
   },
   "Q3": {
-    "question": "프로모션 유형별 net-to-gross 비율과 반복 구매 고객 비율은 어떻게 다른가?",
+    "question": "프로모션 유형별 순매출 대 총매출 비율과 전체 이력상 반복 구매 고객이 차지한 주문 비율은 어떻게 다른가?",
+    "ontologyQuery": "프로모션과 연결된 주문 및 해당 주문의 고객을 예시와 함께 보여주세요.",
     "workSearchTerms": ["FlashWeek", "Percent", "Amount", "Bundle", "BOGO"],
-    "limitations": "net-to-gross는 할인 효과의 대리 지표이지 원가 기반 마진이 아니며 반복 구매는 전체 이력 기준입니다. 프로모션 이후 재구매나 인과관계를 증명하지 않습니다."
+    "limitations": "net-to-gross는 할인 효과의 대리 지표이지 원가 기반 마진이 아닙니다. repeat_customer_pct는 고객 수가 아닌 해당 유형 주문으로 가중한 비율이며 반복 구매는 전체 주문 이력 기준입니다. 프로모션 이후 재구매나 인과관계를 증명하지 않습니다. 일부 기존 업무 문서의 마진 프록시 수치는 이 SQL의 지표 정의·결과와 다를 수 있으므로 일치한다고 가정하지 말고 차이를 밝힙니다."
   },
   "Q4": {
     "question": "품절 스냅샷에 등장하는 상품을 포함한 주문과 나머지 주문의 취소율·문의량은 어떻게 다른가?",
-    "workSearchTerms": ["stockout", "on_hand", "reserved", "AeroPhone X", "SmartWatch Pro"],
-    "limitations": "재고 스냅샷 시점은 주문 시점과 일치하지 않을 수 있으며 차이는 인과관계를 증명하지 않습니다."
+    "ontologyQuery": "재고 스냅샷에 연결된 상품과 그 상품이 포함된 주문을 예시와 함께 보여주세요.",
+    "workSearchTerms": ["stockout", "on_hand", "reserved", "UltraBook 15", "AeroPhone X", "SmartWatch Pro"],
+    "limitations": "주문 항목이 있는 주문만 포함하며 가용 재고가 0 이하인 스냅샷이 한 번이라도 있었던 상품으로 분류합니다. GQL은 재고 상태를 필터링하지 않은 관계 예시입니다. 스냅샷 시점은 주문 시점과 일치하지 않을 수 있으며 차이는 인과관계를 증명하지 않습니다."
   },
   "Q5": {
     "question": "채널·고객 등급·반품 사유별 고객의 전체 이력 반복 구매 비율은 어떠한가?",
+    "ontologyQuery": "반품과 연결된 고객, 주문 및 주문 채널을 예시와 함께 보여주세요.",
     "workSearchTerms": ["Platinum", "DailyTee Cotton", "NotAsDescribed", "return", "repeat customer"],
-    "limitations": "반복 구매는 전체 주문 이력 기준이며 반품 이후 재구매 여부가 아닙니다. 결측 고객 등급은 보완하지 않습니다."
+    "limitations": "각 세그먼트는 주문과 반품의 고객이 일치하는 반품 고객을 중복 제거해 집계하며 고객은 여러 세그먼트에 나타날 수 있습니다. 반복 구매는 전체 주문 이력 기준이며 반품 이후 재구매 여부가 아닙니다. 결측 등급·사유는 보완하지 않습니다."
   }
 }

@@ -1,13 +1,14 @@
 import base64
 import json
 import os
+import ssl
 import sys
 import unittest
 from types import SimpleNamespace
+from urllib.error import URLError
 from unittest.mock import MagicMock, patch
 
-from tools import live_demo
-from tools import azure_demo_auth
+from tools import azure_demo_auth, demo_tls, live_demo
 
 
 def graph_token(claims):
@@ -18,6 +19,60 @@ def graph_token(claims):
 
 
 class LiveDemoTests(unittest.TestCase):
+    def test_https_context_adds_certifi_to_default_trust(self):
+        context = MagicMock()
+        certifi = SimpleNamespace(where=lambda: "/bundled/public-roots.pem")
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch.dict(sys.modules, {"certifi": certifi}),
+            patch.object(ssl, "create_default_context", return_value=context) as default_context,
+        ):
+            self.assertIs(demo_tls.create_https_context(), context)
+        default_context.assert_called_once_with()
+        context.load_verify_locations.assert_called_once_with(cafile=certifi.where())
+
+    def test_explicit_ca_bundle_remains_authoritative(self):
+        context = MagicMock()
+        bundle = "/approved/roots.pem"
+        with (
+            patch.dict(os.environ, {"SSL_CERT_FILE": bundle}, clear=True),
+            patch.object(ssl, "create_default_context", return_value=context) as default_context,
+        ):
+            self.assertIs(demo_tls.create_https_context(), context)
+        default_context.assert_called_once_with(cafile=bundle, capath=None)
+        context.load_verify_locations.assert_not_called()
+
+    def test_json_request_uses_demo_trust_with_and_without_redirects(self):
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        response = MagicMock(status=200)
+        response.__enter__.return_value = response
+        response.read.return_value = b'{"value": []}'
+        opener = SimpleNamespace(open=MagicMock(return_value=response))
+        url = "https://api.fabric.microsoft.com/v1/workspaces"
+        with (
+            patch.object(live_demo, "create_https_context", return_value=context),
+            patch.object(live_demo.urllib.request, "HTTPSHandler", wraps=live_demo.urllib.request.HTTPSHandler) as handler,
+            patch.object(live_demo.urllib.request, "build_opener", return_value=opener) as build,
+            patch.object(live_demo.urllib.request, "urlopen", return_value=response) as urlopen,
+        ):
+            self.assertEqual(live_demo._json_request(url, no_redirect=True), {"value": []})
+            handler.assert_called_once_with(context=context)
+            self.assertTrue(any(isinstance(item, live_demo._NoRedirect) for item in build.call_args.args))
+            urlopen.assert_not_called()
+
+            self.assertEqual(live_demo._json_request(url), {"value": []})
+            self.assertIs(urlopen.call_args.kwargs["context"], context)
+
+    def test_json_request_reports_untrusted_certificates_without_retrying(self):
+        failure = URLError(ssl.SSLCertVerificationError("unable to get local issuer certificate"))
+        with (
+            patch.object(live_demo, "create_https_context"),
+            patch.object(live_demo.urllib.request, "urlopen", side_effect=failure) as urlopen,
+            self.assertRaisesRegex(live_demo.LiveServiceError, r"api\.fabric\.microsoft\.com.*SSL_CERT_FILE"),
+        ):
+            live_demo._json_request("https://api.fabric.microsoft.com/v1/workspaces")
+        urlopen.assert_called_once()
+
     def test_all_live_scenarios_match_track3_queries(self):
         scenarios = live_demo._read_json("track4/scenarios.json")
         queries = live_demo._read_json("track3/data/queries.json")

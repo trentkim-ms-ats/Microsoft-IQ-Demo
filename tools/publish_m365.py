@@ -1,4 +1,4 @@
-"""Publish the Track2 workshop package to explicitly configured live M365 targets."""
+"""Publish the Track 2 workshop package to explicitly configured Microsoft 365 targets."""
 
 import argparse
 import html
@@ -18,6 +18,7 @@ if os.name == "nt":
 else:
     import fcntl
 
+from tools.demo_tls import create_https_context
 from tools.live_demo import GRAPH_API, LiveServiceError, _read_json
 from tools.m365_auth import publisher_profile, publisher_token
 
@@ -44,9 +45,10 @@ def _request(url, *, method="GET", token=None, body=None, headers=None, raw=None
         raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
     request_headers.update(headers or {})
     request = urllib.request.Request(url, data=raw, headers=request_headers, method=method)
+    context = create_https_context()
     for attempt in range(4):
         try:
-            with urllib.request.urlopen(request, timeout=90) as response:
+            with urllib.request.urlopen(request, context=context, timeout=90) as response:
                 payload = response.read()
             break
         except urllib.error.HTTPError as error:
@@ -100,7 +102,7 @@ def _catalog():
         locations.add(location)
     if counts != EXPECTED_COUNTS:
         raise LiveServiceError(
-            f"Track2 manifest counts differ from the expected live package: {counts}"
+            f"Track 2 manifest counts differ from the expected workshop package: {counts}"
         )
     for source, entries in (("Outlook", _messages()), ("Teams", [t["id"] for t in _threads()])):
         expected = {item["id"] for item in catalog if item["source"] == source}
@@ -420,11 +422,11 @@ def publish(config, catalog, token, publisher, state):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True, help="Local tenant target JSON.")
-    parser.add_argument("--apply", action="store_true", help="Perform live M365 writes.")
+    parser.add_argument("--apply", action="store_true", help="Publish content to the configured Microsoft 365 targets.")
     parser.add_argument("--interactive", action="store_true", help="Sign in through IQ Workshop Provisioner.")
     parser.add_argument(
         "--confirm-tenant",
-        help="Must exactly match the configured tenantId to enable live writes.",
+        help="Must exactly match the configured tenantId to publish content.",
     )
     args = parser.parse_args()
     try:
@@ -438,7 +440,7 @@ def main():
             return 0
         if args.confirm_tenant != config["tenantId"]:
             raise LiveServiceError(
-                "For live writes, pass --confirm-tenant with the exact configured tenantId."
+                "To publish content, pass --confirm-tenant with the exact configured tenantId."
             )
         token = publisher_token(config, REQUIRED_SCOPES, interactive=args.interactive)
         publisher = _live_identity(config, token)

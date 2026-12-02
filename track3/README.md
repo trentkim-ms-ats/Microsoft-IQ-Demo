@@ -1,72 +1,68 @@
-# Track 3 · WebIQ
+# Track 3 · Web IQ
 
-Track 3 retrieves public web evidence with the Microsoft Foundry Responses API `web_search` tool. It never reads Fabric rows or Microsoft Graph results, sends internal identifiers, or falls back to saved answers.
+**한국어** · [English](README.en.md)
 
-| Profile | Scenarios | Source policy |
+Track 3은 Microsoft Foundry Responses API의 `web_search`로 공개 웹 근거를 찾습니다. Fabric 행이나 Microsoft Graph 결과를 읽지 않고, 내부 식별자를 보내거나 저장된 답변으로 대체하지 않습니다.
+
+| 프로필 | 시나리오 | 출처 정책 |
 | --- | --- | --- |
-| `workshop` (default) | Original Q1 payment-provider status, Q2 US weather/transport notices, Q3 electronics safety/security | [Workshop-derived catalog](data/source_catalog.json); exact official host allowlists and at least two distinct citations per scenario |
-| `demo` | Existing Track 1/4-aligned Q1–Q5 | [Public guidance queries](data/queries.json); at least one cited public HTTPS source per scenario |
-| `all` | Both profiles | Runs each profile independently and writes two reports |
+| `workshop`(기본값) | 원본 Q1 결제 서비스 상태, Q2 미국 기상·교통 공지, Q3 전자제품 안전·보안 | [워크숍 기반 카탈로그](data/source_catalog.json), 정확한 공식 호스트 허용 목록 및 시나리오당 서로 다른 인용 두 개 이상 |
+| `demo` | Track 1·4에 대응하는 기존 Q1–Q5 | [공개 안내 질의](data/queries.json), 시나리오당 공개 HTTPS 출처를 하나 이상 인용 |
+| `all` | 두 프로필 모두 | 프로필을 각각 실행하고 보고서 두 개를 작성 |
 
-The profiles deliberately have different Q3 meanings: workshop Q3 is product safety/security, not the integrated demo’s promotion metrics. The upstream fixture and simulation runner are not part of the live demo. See [source provenance](../SOURCES.md).
+프로필마다 Q3의 의미를 다르게 유지합니다. 워크숍 Q3는 제품 안전·보안이며 통합 데모의 프로모션 지표가 아닙니다. 원본 테스트용 응답과 시뮬레이션 실행기는 데모에 포함하지 않습니다. [출처](../SOURCES.md)를 참고하세요.
 
-## Provision a dedicated Azure deployment
+## Azure 전용 배포 준비
 
-Use an existing, enabled Azure subscription and the [separate Azure CLI login](../docs/SETUP.md#separate-azure-identity-for-tracks-1-3-and-4). The provisioner requires permission to create the resource group, Foundry account, model deployment, and account-scoped role assignment. The default command prints a local plan. Review the target before adding `--apply`.
+활성 Azure 구독 및 [별도의 Azure CLI 로그인](../docs/SETUP.md#separate-azure-identity-for-tracks-1-3-and-4)을 사용합니다. `.env`에 `AZURE_OPENAI_SUBSCRIPTION`, `IQ_TRACK3_RESOURCE_GROUP`, `IQ_TRACK3_ACCOUNT`를 설정합니다. 리소스 그룹, Foundry 계정, 모델 배포, 계정 범위 역할을 만드는 권한이 필요합니다. 계획을 검토한 뒤 `--apply`로 실행하고 표시된 테넌트를 확인하세요.
 
 ```bash
-python3 -m tools.provision_track3_foundry \
-  --subscription "$AZURE_OPENAI_SUBSCRIPTION" \
-  --resource-group rg-iq-webiq \
-  --account "$WEBIQ_FOUNDRY_ACCOUNT" \
-  --location eastus
+python3 -m tools.run_demo setup track3-model
+python3 -m tools.run_demo setup track3-model --apply
 ```
 
-Choose a globally unique `WEBIQ_FOUNDRY_ACCOUNT`. `--apply` creates the tagged group, keyless Foundry account, and `gpt-5.6-sol` (`2026-07-09`, `GlobalStandard`, 400 capacity units by default), subject to the regional catalog and subscription quota. The version is pinned; review and explicitly provision a new version before it retires. The script grants `Cognitive Services OpenAI User` to the verified Azure CLI user on **that account only**. The public HTTPS endpoint requires Entra authentication; local API-key auth is disabled. Model inference and Web Search are billed on usage.
+`IQ_TRACK3_ACCOUNT`에는 전역에서 고유한 이름을 지정하세요. `--apply`는 지역 카탈로그와 구독 할당량을 확인하고 태그가 있는 그룹, 키 인증을 쓰지 않는 Foundry 계정, `gpt-5.6-sol` 배포(기본 `2026-07-09`, `GlobalStandard`, 용량 400 단위)를 만듭니다. 버전은 고정됩니다. 사용 종료 전에 새 버전을 검토하고 명시적으로 배포하세요. 실행 사용자는 **해당 계정에만** `Cognitive Services OpenAI User` 역할을 받습니다. 공개 HTTPS 엔드포인트는 Entra 인증을 요구하고 로컬 API 키 인증은 꺼져 있습니다. 모델 추론과 Web Search는 사용량에 따라 과금됩니다.
 
-Run the same command and options to resume or reuse a matching provisioned stack. The script refuses untagged groups, unrelated resources, and mismatched accounts or model deployments; it does not resize or delete anything or create a new subscription. The resulting `track3/foundry.provisioned.local.json` contains only target metadata and is ignored by Git. Pass it explicitly to the briefing command so other tracks keep their existing configuration:
+같은 명령과 옵션으로 일치하는 배포의 설정을 재개하거나 재사용합니다. 스크립트는 태그 없는 그룹, 관련 없는 리소스, 일치하지 않는 계정이나 배포를 거부합니다. 용량을 바꾸거나 삭제하거나 새 구독을 만들지 않습니다. 생성된 `track3/foundry.provisioned.local.json`에는 대상 메타데이터만 있으며 Git에서 제외합니다. 다른 트랙의 설정을 그대로 두려면 브리핑에서 이 파일을 명시적으로 선택합니다.
 
 ```bash
 python3 -m tools.run_track3_daily_briefing \
   --provisioned-config track3/foundry.provisioned.local.json --profile all
 ```
 
-The provisioned-target path bounds response output and can wait up to two minutes per HTTP 429 retry (at most two retries per request). It does not change the citation gates or use a different deployment when throttled.
+전용 대상 경로는 응답 출력 크기를 제한합니다. HTTP 429에는 요청당 두 번까지 재시도하며 한 번에 최대 2분 대기합니다. 인용 기준을 바꾸거나 요청 제한 시 다른 배포를 쓰지 않습니다.
 
-## Run the briefing
+## 브리핑 실행
 
-Prerequisites: Python 3.10+, an existing Azure OpenAI model deployment that supports Responses and Web Search, and an approved Azure identity with `Cognitive Services OpenAI User` and read access to the resource. For the demo, use the [separate Azure account and tenant](../docs/SETUP.md#separate-azure-identity-for-tracks-1-3-and-4), not the Track 2 account. Confirm that your organization allows Web Search and its public data processing and usage costs. Run from the repository root.
+Python 3.10 이상, Responses 및 Web Search를 지원하는 기존 Azure OpenAI 배포, 해당 리소스의 읽기 권한과 `Cognitive Services OpenAI User` 역할이 있는 승인된 Azure 사용자가 필요합니다. Track 2 계정이 아니라 [별도 Azure 데모 계정과 테넌트](../docs/SETUP.md#separate-azure-identity-for-tracks-1-3-and-4)를 쓰세요. 조직에서 Web Search, 공개 데이터 처리 및 사용 비용을 허용하는지 확인하고 저장소 루트에서 실행합니다.
 
-An `Enabled` subscription and a `Succeeded` deployment are necessary but do not prove inference access. If a plain Responses request (without Web Search) also returns `401 PermissionDenied`, check the signed-in user or federated identity's role on the exact Foundry account. Azure `Owner` has no inference data actions. Assign `Cognitive Services OpenAI User` only on the approved Foundry account, allow time for propagation, and retry. The briefing runner never grants roles or switches credentials.
+구독의 `Enabled` 상태와 배포의 `Succeeded` 상태만으로 추론 접근 권한이 입증되지는 않습니다. Web Search가 없는 일반 Responses 요청도 `401 PermissionDenied`를 반환하면 로그인 사용자 또는 페더레이션 사용자의 해당 Foundry 계정 역할을 확인합니다. Azure `Owner`는 추론 데이터 작업 권한이 없습니다. 승인된 계정에만 `Cognitive Services OpenAI User`를 배정하고 전파 후 다시 실행합니다. 브리핑 실행기는 역할을 할당하거나 자격 증명을 전환하지 않습니다.
 
 ```bash
 python3 -m tools.run_track3_daily_briefing --profile all --check-config
 
-python3 -m tools.run_track3_daily_briefing \
-  --profile all \
-  --resource-group "$AZURE_RESOURCE_GROUP" \
-  --account "$AZURE_AI_ACCOUNT_NAME" \
-  --subscription "$AZURE_OPENAI_SUBSCRIPTION" \
-  --deployment "$AZURE_OPENAI_MODEL"
+python3 -m tools.run_track3_daily_briefing --profile all
 ```
 
-Use the existing dedicated CLI login, or sign in to it if needed using the [separate Azure identity setup](../docs/SETUP.md#separate-azure-identity-for-tracks-1-3-and-4). The script reads the selected resource and checks that the deployment is ready; it does not create resources or modify Azure settings. Supply `--subscription` with the deployment discovery arguments, or set the target in the documented environment variables and omit the arguments.
+`--provisioned-config`를 지정하지 않으면 `.env`의 Foundry 그룹·계정·구독·배포를 읽습니다. 기존 전용 CLI 로그인을 쓰거나 [별도 로그인 안내](../docs/SETUP.md#separate-azure-identity-for-tracks-1-3-and-4)에 따라 로그인합니다. 스크립트는 선택한 리소스를 읽어 배포 상태를 확인할 뿐 리소스나 Azure 설정을 변경하지 않습니다.
 
-Track 3 derives `https://<custom-subdomain>.openai.azure.com` by default. To use the same account's Foundry endpoint, set `AZURE_OPENAI_ENDPOINT=https://<custom-subdomain>.services.ai.azure.com` explicitly. This setting is honored with either CLI arguments or environment variables. The runner verifies the custom subdomain against the approved Azure resource and never switches endpoints automatically. It uses only the verified Azure CLI identity, without API-key or bearer overrides. If Python cannot verify TLS, configure an approved CA bundle; do not disable certificate verification.
+Track 3의 기본 엔드포인트는 `https://<custom-subdomain>.openai.azure.com`입니다. 같은 계정의 Foundry 엔드포인트를 쓰려면 `AZURE_OPENAI_ENDPOINT=https://<custom-subdomain>.services.ai.azure.com`을 명시합니다. CLI 인자 또는 환경 변수 어느 쪽을 사용해도 이 설정을 적용합니다. 실행기는 하위 도메인을 승인된 Azure 리소스와 대조하고 엔드포인트를 자동 전환하지 않습니다. API 키나 Bearer 토큰 재정의 없이 검증된 Azure CLI 계정만 사용합니다. Python TLS 검증이 실패하면 승인된 CA 번들을 지정하고 인증서 검증은 유지합니다.
 
 ```bash
 python3 -m tools.run_track3_daily_briefing --scenario Q1 --days 14
 python3 -m tools.run_track3_daily_briefing --profile demo
 ```
 
-`--days` sets a public UTC lookback for the workshop profile (default 7, range 1–90). `--scenario` requires a single profile. This script does not execute Track 4; [Track 4](../track4/README.md) independently collects its own current web evidence.
+`--days`는 워크숍 프로필의 공개 조회 기간(UTC, 기본 7일, 범위 1–90일)을 지정합니다. `--scenario`는 단일 프로필일 때만 사용합니다. 이 스크립트는 Track 4를 실행하지 않습니다. [Track 4](../track4/README.md)는 자체 최신 웹 근거를 찾습니다.
 
-To run both tracks in order while using this track's provisioned target, see the [ordered launcher](../docs/DEMO.md#run-track-3-then-track-4). Track 4 retains its own environment-configured target.
+[통합 검증기](../README.md#4-verify-and-review-the-evidence)는 기본적으로 Track 3 전용 대상 파일을 사용합니다. Track 4는 자체 환경에 구성된 대상을 유지합니다.
 
-## Output and automation
+검색이 완료됐지만 워크숍 응답이 인용 기준을 통과하지 못하면 공식 사이트 제한을 명시해 공개 질의를 한 번 새로 실행합니다. 두 요청 모두 도메인과 인용 기준은 같습니다. 두 번째도 실패하면 답변을 보류합니다.
 
-Each run writes `briefing.json` and `briefing.md` to a new directory under `outputs/track3/`. The runner requires a completed `web_search_call` and valid titled URL annotations. A list of consulted (but uncited) websites does not count. Reports preserve URLs, observation time, scope, and interpretation boundaries. A failed scenario stays failed, produces no publishable answer, and makes the command exit nonzero; the other scenarios still run. The report always requires human review: checking the links does not establish the event date, geographic relevance, independence of sources, or a connection to internal metrics.
+## 출력 및 자동화
 
-[The GitHub Actions workflow](../.github/workflows/track3-webiq-briefing.yml) runs the same command and uploads the briefing, including recorded failures. Configure an approved `webiq` GitHub environment with `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_SUBSCRIPTION_ID`, `AZURE_RESOURCE_GROUP`, `AZURE_AI_ACCOUNT_NAME`, `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_MODEL`, and `IQ_M365_TENANT_ID` as variables. The last value is the Track 2 tenant UUID, used only to enforce separation. Configure Azure OIDC federation for `repo:OWNER/REPO:environment:webiq`, protect that environment, and grant read and inference access only to the approved resource. No API key is required. The workflow can be run manually or called from a separately approved scheduler workflow with `id-token: write`; no recurring schedule is enabled by default.
+매 실행은 `outputs/track3/` 하위 새 디렉터리에 `briefing.json`과 `briefing.md`를 저장합니다. 완료된 `web_search_call`과 제목이 있는 유효한 URL 인용이 필요합니다. 참고만 하고 인용하지 않은 사이트는 인정하지 않습니다. 보고서에는 URL, 조회 시각, 범위, 해석의 한계를 남깁니다. 실패한 시나리오는 성공으로 표시하지 않고 답변을 내놓지 않으며 종료 코드는 0이 아닙니다. 다른 시나리오는 계속 실행합니다. 링크 검증만으로 이벤트 날짜, 지역 관련성, 출처 독립성, 내부 지표와의 관계를 입증하지 못하므로 사람의 검토가 필요합니다.
 
-See [live validation](../docs/VALIDATION.md#live-acceptance-gates) for the latest verified result.
+[GitHub Actions 워크플로](../.github/workflows/track3-webiq-briefing.yml)는 같은 명령을 실행해 실패 기록을 포함한 브리핑을 업로드합니다. 승인된 `webiq` GitHub 환경에 `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_SUBSCRIPTION_ID`, `AZURE_RESOURCE_GROUP`, `AZURE_AI_ACCOUNT_NAME`, `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_MODEL`, `IQ_M365_TENANT_ID` 변수를 구성합니다. 마지막 값은 테넌트 분리를 확인하기 위한 Track 2 테넌트 UUID입니다. `repo:OWNER/REPO:environment:webiq`에 Azure OIDC 페더레이션을 구성하고 환경을 보호하며 승인 리소스에만 읽기와 추론 권한을 부여합니다. API 키는 필요 없습니다. 워크플로를 수동 실행하거나 별도로 승인된 스케줄러에서 `id-token: write`로 호출할 수 있습니다. 기본 반복 일정은 없습니다.
+
+최신 결과는 [검증 결과](../docs/VALIDATION.md#acceptance-criteria)를 참고하세요.

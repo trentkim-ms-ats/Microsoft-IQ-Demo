@@ -1,17 +1,21 @@
-# Sources and redistribution
+# 출처 및 재배포
 
-## Workshop data
+**한국어** · [English](SOURCES.en.md)
 
-- Original repository: <https://github.com/trentkim-ms-ats/microsoft-iq-workshop>
-- Track1 data reference commit: `b16d5fd8ed481f86eb47d5d4625268ef65a7793b`
-- Track2 content package reference commit: `b16d5fd8ed481f86eb47d5d4625268ef65a7793b`
-- Track3 source catalog and briefing design reference commit: `b16d5fd8ed481f86eb47d5d4625268ef65a7793b`
-- The repository did not contain a `LICENSE`, `COPYING`, or `NOTICE` file at the referenced revision. Public visibility is not permission to redistribute. The requested copies are included here, but the upstream rights have not been independently granted or confirmed. Check authorization before redistributing this repository or its source package.
+## 워크숍 데이터
 
-Track1 includes the original 14 CSV files. Track2 includes the original content definitions and generated 60-item package: 15 SharePoint documents, 12 OneDrive documents, 15 Outlook messages, and 18 Teams threads/55 messages. They are source content for publishing to the configured demo tenant, not local demo results. Track2's uploader sends emails only to the publisher and posts as that account; it does not impersonate source roles or establish M365 ACLs.
+- 원본 저장소: <https://github.com/trentkim-ms-ats/microsoft-iq-workshop>
+- Track 1 데이터 기준 커밋: `b16d5fd8ed481f86eb47d5d4625268ef65a7793b`
+- Track 2 콘텐츠 패키지 기준 커밋: `b16d5fd8ed481f86eb47d5d4625268ef65a7793b`
+- Track 3 검색 원천 카탈로그와 브리핑 설계 기준 커밋: `b16d5fd8ed481f86eb47d5d4625268ef65a7793b`
+- 해당 커밋에는 `LICENSE`, `COPYING`, `NOTICE` 파일이 없었습니다. 공개되어 있다고 해서 재배포가 허용되는 것은 아닙니다. 요청된 복사본은 이 저장소에 포함되어 있으나 원본 이용 권한은 별도로 부여되거나 확인되지 않았습니다. 이 저장소나 원본 패키지 또는 번역본을 재배포하기 전에 권한을 확인하세요.
 
-## Live-demo implementation
+Track 1에는 원본 CSV 14개가 있습니다. Track 2에는 원본 콘텐츠 정의와 생성된 업무 항목 60개가 있습니다. SharePoint 문서 15개, OneDrive 문서 12개, Outlook 메일 15개, Teams 스레드 18개(메시지 55개)입니다. 이는 지정한 데모 테넌트에 게시할 원본 자료이지 로컬 데모 결과가 아닙니다. Track 2 게시 도구는 게시자 본인에게만 메일을 보내고 해당 계정으로 게시합니다. 샘플 역할을 사칭하거나 M365 접근 권한을 구성하지 않습니다.
 
-Track3 independently implements the factual scenario topics and official source hostnames from upstream `track3/data/source_catalog.json` and the automation pattern from `tools/run_track3_daily_briefing.py`. The original templates, scripts, and `web_evidence_fixture.json` are not copied into the live demo. The separate integrated profile retains its five generic public queries aligned to Track1. Track4 stores scenario questions, metric limitations, and synthesis guidance; no tenant result or simulated response is stored.
+Word 영어판은 이 샘플의 열람용 번역입니다. 원본 파일, 게시 매니페스트, 게시 대상과 건수는 그대로 유지합니다.
 
-External sites are referenced only at runtime by Foundry Web Search. Their pages, results, brands, or content are not included in this repository. Verify service terms and content rights before recording or redistributing live results.
+## 데모 구현
+
+Track 3은 원본 `track3/data/source_catalog.json`의 시나리오 주제 및 공식 출처 호스트명과 `tools/run_track3_daily_briefing.py`의 자동화 방식을 독립적으로 구현합니다. 원본 템플릿, 스크립트, `web_evidence_fixture.json`은 데모에 복사하지 않았습니다. 별도의 통합 프로필은 Track 1에 대응하는 공개 질의 5개를 사용합니다. Track 4에는 시나리오 질문, 지표의 한계, 합성 지침만 있으며 테넌트의 조회 결과나 모의 응답은 저장하지 않습니다.
+
+외부 사이트는 Foundry Web Search가 실행될 때만 참조합니다. 해당 페이지, 검색 결과, 브랜드 자료 및 콘텐츠는 저장소에 포함하지 않습니다. 실제 결과를 녹화하거나 재배포하기 전에 서비스 약관과 콘텐츠 이용 권한을 확인하세요.

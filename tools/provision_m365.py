@@ -1,4 +1,4 @@
-"""Provision isolated Microsoft 365 resources for the live Track2 workshop."""
+"""Provision isolated Microsoft 365 resources for the Track 2 workshop."""
 
 import argparse
 import http.client
@@ -18,6 +18,7 @@ if os.name == "nt":
 else:
     import fcntl
 
+from tools.demo_tls import create_https_context
 from tools.live_demo import GRAPH_API, LiveServiceError, _graph_token_claims
 from tools.m365_auth import publisher_token
 
@@ -75,10 +76,11 @@ def _request(url, *, method="GET", token=None, body=None):
         headers["Content-Type"] = "application/json"
         raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
     request = urllib.request.Request(url, data=raw, headers=headers, method=method)
+    context = create_https_context()
     attempts = 3 if method == "GET" else 1
     for attempt in range(attempts):
         try:
-            with urllib.request.urlopen(request, timeout=90) as response:
+            with urllib.request.urlopen(request, context=context, timeout=90) as response:
                 payload = response.read()
                 result = json.loads(payload) if payload else {}
                 return result, response.headers, response.status
@@ -257,7 +259,7 @@ def _ensure_team(config, publisher, state, token):
         payload = {
             "displayName": config["teamDisplayName"],
             "description": config.get(
-                "teamDescription", "Private team for the live Microsoft IQ workshop."
+                "teamDescription", "Private team for the Microsoft IQ workshop."
             ),
             "visibility": "private",
             "firstChannelName": "General",
@@ -352,7 +354,7 @@ def _ensure_channel(team_id, name, publisher, state, token):
         if not channel_id:
             payload = {
                 "displayName": name,
-                "description": "Live Microsoft IQ workshop channel.",
+                "description": "Microsoft IQ workshop channel.",
                 "membershipType": "shared",
                 "members": [
                     {
@@ -795,7 +797,7 @@ def main():
         default=ROOT / "track2/provision-config.local.json",
         help="Local tenant/account config (default: track2/provision-config.local.json).",
     )
-    parser.add_argument("--apply", action="store_true", help="Create live M365 resources.")
+    parser.add_argument("--apply", action="store_true", help="Create resources in the configured Microsoft 365 tenant.")
     parser.add_argument("--interactive", action="store_true", help="Sign in through IQ Workshop Provisioner (publisher-only).")
     parser.add_argument(
         "--publisher-only",
@@ -804,7 +806,7 @@ def main():
     )
     parser.add_argument(
         "--confirm-tenant",
-        help="Must exactly match tenantId before any live Graph writes.",
+        help="Must exactly match tenantId before writing to Microsoft Graph.",
     )
     parser.add_argument(
         "--output",
@@ -829,7 +831,7 @@ def main():
             return 0
         if args.confirm_tenant != config["tenantId"]:
             raise LiveServiceError(
-                "For live provisioning, pass --confirm-tenant with the exact tenantId."
+                "To provision resources, pass --confirm-tenant with the exact tenantId."
             )
         if args.output.exists() and not args.overwrite_output:
             raise LiveServiceError(

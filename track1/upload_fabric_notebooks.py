@@ -5,7 +5,6 @@ import base64
 import json
 import os
 import re
-import ssl
 import subprocess
 import sys
 import time
@@ -14,11 +13,14 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from tools.azure_demo_auth import separate_identity
+from tools import env_config
+from tools.azure_demo_auth import require_separate_identity, separate_identity
+from tools.demo_tls import create_https_context
 
 FABRIC_API = "https://api.fabric.microsoft.com/v1"
 NOTEBOOKS = (
@@ -26,17 +28,6 @@ NOTEBOOKS = (
     Path("IQ_Workshop_Ontology_AutoCreate.ipynb"),
 )
 MAX_OPERATION_POLLS = 60
-
-
-def _ssl_context() -> ssl.SSLContext:
-    ca_file = os.environ.get("SSL_CERT_FILE")
-    if ca_file:
-        return ssl.create_default_context(cafile=ca_file)
-    try:
-        import certifi
-    except ImportError:
-        return ssl.create_default_context()
-    return ssl.create_default_context(cafile=certifi.where())
 
 
 def _get_token() -> str:
@@ -82,7 +73,7 @@ def _request(
     request = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
         with urllib.request.urlopen(
-            request, context=_ssl_context(), timeout=60
+            request, context=create_https_context(), timeout=60
         ) as response:
             raw = response.read()
             payload = json.loads(raw.decode("utf-8")) if raw else None
@@ -400,11 +391,10 @@ def main() -> int:
     )
     parser.add_argument(
         "--workspace-id",
-        default=os.environ.get("FABRIC_WORKSPACE_ID"),
         help="대상 Fabric Workspace ID (또는 FABRIC_WORKSPACE_ID 환경 변수)",
     )
-    parser.add_argument("--lakehouse-id", help="Notebook 기본 Lakehouse ID")
-    parser.add_argument("--lakehouse-name", help="Notebook 기본 Lakehouse 이름")
+    parser.add_argument("--lakehouse-id", help="Notebook 기본 Lakehouse ID (기본: .env에 설정된 대상)")
+    parser.add_argument("--lakehouse-name", help="Notebook 기본 Lakehouse 이름 (기본: .env에 설정된 대상)")
     parser.add_argument(
         "--apply",
         action="store_true",
@@ -416,15 +406,32 @@ def main() -> int:
         help="기존 Notebook의 definition 전체를 저장소 파일로 교체합니다.",
     )
     args = parser.parse_args()
-    if not args.workspace_id:
-        parser.error("--workspace-id 또는 FABRIC_WORKSPACE_ID가 필요합니다.")
     try:
+        env_config.load_env()
+        workspace_id = args.workspace_id
+        lakehouse_id, lakehouse_name = args.lakehouse_id, args.lakehouse_name
+        if workspace_id is None:
+            workspace_id = os.environ.get("FABRIC_WORKSPACE_ID", "").strip()
+        if not workspace_id:
+            parser.error("--workspace-id 또는 .env에 FABRIC_WORKSPACE_ID가 필요합니다.")
+        if all(value is None for value in (args.workspace_id, lakehouse_id, lakehouse_name)):
+            lakehouse_id = os.environ.get("FABRIC_LAKEHOUSE_ID", "").strip()
+            if not lakehouse_id:
+                parser.error(".env에 FABRIC_LAKEHOUSE_ID를 설정하세요.")
+            try:
+                workspace_id, lakehouse_id = str(UUID(workspace_id)), str(UUID(lakehouse_id))
+            except ValueError as error:
+                raise ValueError("FABRIC_WORKSPACE_ID 및 FABRIC_LAKEHOUSE_ID는 UUID여야 합니다.") from error
+            require_separate_identity()
+            lakehouse_name = (
+                os.environ.get("FABRIC_LAKEHOUSE_NAME", "").strip() or env_config.DEFAULT_LAKEHOUSE_NAME
+            )
         print(
             json.dumps(
                 publish(
-                    args.workspace_id,
-                    lakehouse_id=args.lakehouse_id,
-                    lakehouse_name=args.lakehouse_name,
+                    workspace_id,
+                    lakehouse_id=lakehouse_id,
+                    lakehouse_name=lakehouse_name,
                     apply=args.apply,
                     update_existing=args.update_existing,
                 ),

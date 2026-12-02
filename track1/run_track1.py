@@ -16,6 +16,7 @@ if str(REPOSITORY_ROOT) not in sys.path:
 
 from track1 import deploy_fabric, materialize_graph
 from track1.standardization import RULES
+from tools import env_config
 
 NOTEBOOK_NAME = "IQ_Workshop_Track1_KO"
 MAX_JOB_POLLS = 240
@@ -176,6 +177,7 @@ def main() -> int:
     )
     args = parser.parse_args()
     try:
+        env_config.load_env()
         result = run(
             workspace_id=args.workspace_id,
             lakehouse_id=args.lakehouse_id,

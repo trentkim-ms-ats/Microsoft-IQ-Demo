@@ -51,7 +51,7 @@ jobs:
           client-id: ${{ vars.AZURE_CLIENT_ID }}
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
-      - name: Run the live briefing
+      - name: Run the briefing
         run: python -m tools.run_track3_daily_briefing --profile "$WEBIQ_PROFILE"
       - name: Save the briefing and failure details
         if: ${{ !cancelled() }}

@@ -52,7 +52,7 @@ WITH unique_orders AS (
 )
 SELECT po.promotion_type, COUNT(*) AS orders_count,
        ROUND(1.0 * SUM(CAST(o.net_amount AS FLOAT)) / NULLIF(SUM(CAST(o.gross_amount AS FLOAT)), 0), 4) AS net_to_gross,
-       ROUND(100.0 * AVG(rc.is_repeat), 2) AS repeat_customer_pct
+       ROUND(100.0 * AVG(rc.is_repeat * 1.0), 2) AS repeat_customer_pct
 FROM promotion_orders po JOIN unique_orders o ON o.order_id = po.order_id
 JOIN repeat_customers rc ON rc.customer_id = o.customer_id
 GROUP BY po.promotion_type ORDER BY po.promotion_type;
@@ -71,7 +71,7 @@ WITH stockout_products AS (
   SELECT order_id, COUNT(*) AS ticket_count FROM workshop_support_tickets GROUP BY order_id
 )
 SELECT f.has_stockout_product, COUNT(*) AS orders_count,
-       ROUND(100.0 * AVG(f.cancelled), 2) AS cancellation_rate_pct,
+       ROUND(100.0 * SUM(f.cancelled) / COUNT(*), 2) AS cancellation_rate_pct,
        ROUND(AVG(COALESCE(t.ticket_count, 0) * 1.0), 2) AS tickets_per_order
 FROM order_flags f LEFT JOIN ticket_counts t ON t.order_id = f.order_id
 GROUP BY f.has_stockout_product ORDER BY f.has_stockout_product;
@@ -89,7 +89,7 @@ WITH unique_orders AS (
   JOIN workshop_channels ch ON ch.channel_id = o.channel_id
 )
 SELECT s.channel_name, s.customer_tier, s.return_reason, COUNT(*) AS customers_count,
-       ROUND(100.0 * AVG(rc.is_repeat), 2) AS repeat_customer_pct
+       ROUND(100.0 * AVG(rc.is_repeat * 1.0), 2) AS repeat_customer_pct
 FROM segments s JOIN repeat_customers rc ON rc.customer_id = s.customer_id
 GROUP BY s.channel_name, s.customer_tier, s.return_reason
 ORDER BY s.channel_name, s.customer_tier, s.return_reason;

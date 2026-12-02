@@ -27,11 +27,11 @@ def publisher_profile(config, token, required_scopes):
     return profile
 
 
-def publisher_token(config, scopes, *, interactive=False, app_state=APP_STATE_PATH):
+def publisher_token(config, scopes, *, interactive=False, existing_consent=False, app_state=APP_STATE_PATH):
     if not interactive:
         token = os.environ.get("GRAPH_ACCESS_TOKEN")
         if not token:
-            raise LiveServiceError("Use --interactive or set a delegated GRAPH_ACCESS_TOKEN.")
+            raise LiveServiceError("Use an existing publisher SSO session or set an approved delegated GRAPH_ACCESS_TOKEN.")
         return token
 
     app = json.loads(Path(app_state).read_text(encoding="utf-8"))
@@ -48,25 +48,39 @@ def publisher_token(config, scopes, *, interactive=False, app_state=APP_STATE_PA
         raise LiveServiceError("The Entra state must have valid tenant and client IDs.") from error
     try:
         from msal import PublicClientApplication
+        from msal.exceptions import MsalError
         from msal.oauth2cli.oauth2 import BrowserInteractionTimeoutError
+        from requests.exceptions import RequestException
     except ImportError as error:
-        raise LiveServiceError("Install MSAL with `python3 -m pip install -r requirements-live.txt`.") from error
+        raise LiveServiceError("Install MSAL with `python3 -m pip install -r requirements.txt`.") from error
 
-    client = PublicClientApplication(
-        client_id, authority=f"https://login.microsoftonline.com/{tenant}",
-        exclude_scopes=["offline_access"],
+    message = (
+        "Using the existing publisher browser session without a consent prompt."
+        if existing_consent else "Opening Microsoft sign-in for the configured publisher."
     )
-    print("Opening Microsoft sign-in for the configured publisher.", file=sys.stderr, flush=True)
+    print(message, file=sys.stderr, flush=True)
     try:
+        client = PublicClientApplication(
+            client_id, authority=f"https://login.microsoftonline.com/{tenant}",
+            exclude_scopes=["offline_access"],
+        )
         result = client.acquire_token_interactive(
             [f"https://graph.microsoft.com/{scope}" for scope in sorted(scopes)],
             login_hint=config["publisherUpn"],
-            timeout=180,
+            prompt="none" if existing_consent else None,
+            timeout=45 if existing_consent else 180,
         )
     except BrowserInteractionTimeoutError:
         raise LiveServiceError("Microsoft browser sign-in timed out without a token.") from None
+    except (MsalError, RequestException):
+        raise LiveServiceError("Microsoft sign-in failed for the registered publisher app.") from None
     token = result.get("access_token")
     if not token:
+        if existing_consent:
+            raise LiveServiceError(
+                f"Publisher SSO failed: {result.get('error', 'no token')}. "
+                "An existing browser session and approved delegated scopes are required; no prompt was requested."
+            )
         raise LiveServiceError(f"Microsoft sign-in failed: {result.get('error', 'no token')}.")
     claims, _ = _graph_token_claims(token)
     if (claims.get("azp") or claims.get("appid")) != client_id:

@@ -214,7 +214,7 @@ def _register_with_lock(config, existing_object_id, full_demo=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=ROOT / "track2/provision-config.local.json")
-    parser.add_argument("--apply", action="store_true", help="Register or verify live resources.")
+    parser.add_argument("--apply", action="store_true", help="Register or verify the app in the configured tenant.")
     parser.add_argument("--confirm-tenant", help="Exact configured tenant ID.")
     parser.add_argument(
         "--full-demo", action="store_true",

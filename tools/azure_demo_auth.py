@@ -18,11 +18,11 @@ class AzureContextError(ValueError):
     """The selected identity or resource could not be verified."""
 
 
-def cli_json(*args):
+def cli_json(*args, env=None):
     try:
         result = subprocess.run(
             ["az", *args, "--only-show-errors", "-o", "json"],
-            capture_output=True, text=True, check=False, timeout=60,
+            capture_output=True, text=True, check=False, timeout=60, env=env,
         )
     except (FileNotFoundError, subprocess.TimeoutExpired) as error:
         raise AzureContextError("Azure CLI is missing or did not respond.") from error
@@ -59,11 +59,14 @@ class AzureDemoIdentity:
 
     def verify_cli(self, subscription=None):
         args = ("--subscription", subscription) if subscription else ()
-        current = cli_json("account", "show", *args)
-        if not isinstance(current, dict) or (current.get("tenantId") or "").casefold() != self.tenant:
-            raise AzureContextError("Azure CLI is not using the configured Azure demo tenant.")
-        if (current.get("user", {}).get("name") or "").casefold() != self.account:
-            raise AzureContextError("Azure CLI is not signed in as the configured Azure demo account.")
+        self.verify_profile(cli_json("account", "show", *args), subscription)
+
+    def verify_profile(self, current, subscription=None):
+        if not isinstance(current, dict) or str(current.get("tenantId", "")).casefold() != self.tenant:
+            raise AzureContextError("Azure CLI is not using the configured demo tenant.")
+        user = current.get("user")
+        if not isinstance(user, dict) or str(user.get("name", "")).casefold() != self.account:
+            raise AzureContextError("Azure CLI is not signed in as the configured demo account.")
         if subscription and current.get("state") != "Enabled":
             raise AzureContextError(
                 "The selected Azure demo subscription is not Enabled. "

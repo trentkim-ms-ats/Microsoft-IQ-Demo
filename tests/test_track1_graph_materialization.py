@@ -126,6 +126,31 @@ class Track1GraphMaterializationTests(unittest.TestCase):
         self.assertEqual(request.call_count, 1)
         refresh.assert_not_called()
 
+    def test_apply_stops_before_writing_a_graph_that_differs_from_the_configured_id(self):
+        name = f"Track1_graph_{ONTOLOGY.replace('-', '')}"
+        with (
+            patch.object(materialize_graph.deploy_fabric, "_list_items", side_effect=[
+                [{"id": ONTOLOGY, "displayName": "Track1"}],
+                [{"id": "12345678-2222-3333-4444-555555555555", "displayName": name, "type": "GraphModel"}],
+            ]),
+            patch.object(materialize_graph.deploy_fabric, "_fabric_request", return_value=(
+                200, {"type": "Lakehouse", "displayName": "Lakehouse"}, {},
+            )),
+            patch.object(materialize_graph, "_verify_ontology_definition", return_value={
+                "entity_count": 14, "relationship_count": 18, "lakehouse_id": LAKEHOUSE,
+            }),
+            patch.object(materialize_graph, "_request_and_wait") as request,
+            patch.object(materialize_graph, "_job_refresh_graph") as refresh,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "does not match FABRIC_GRAPH_MODEL_ID"):
+                materialize_graph.run(
+                    workspace_id=WORKSPACE, ontology_id=ONTOLOGY, lakehouse_id=LAKEHOUSE,
+                    expected_graph_model_id="98765432-2222-3333-4444-555555555555",
+                    apply=True, fabric_token="token",
+                )
+        request.assert_not_called()
+        refresh.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

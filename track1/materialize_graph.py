@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import os
 import sys
 import time
 import uuid
@@ -19,6 +20,8 @@ if str(REPOSITORY_ROOT) not in sys.path:
 from track1 import create_ontology_fabric, deploy_fabric
 from track1.create_ontology_fabric import FOREIGN_KEYS, TABLES, TABLE_BY_ENTITY
 from track1.standardization import RULES, property_bindings
+from tools import env_config
+from tools.azure_demo_auth import require_separate_identity
 
 GRAPH_API = "https://api.fabric.microsoft.com/v1"
 ONELAKE_GRAPH_HOST = "onelake.pbidedicated.windows.net"
@@ -63,11 +66,15 @@ def _verify_ontology_definition(
     lakehouse_id: str,
     lakehouse_name: str,
     token: str,
+    *,
+    definition_response: Any = None,
 ) -> dict[str, int]:
-    url = (
-        f"{GRAPH_API}/workspaces/{workspace_id}/ontologies/{ontology_id}/getDefinition"
-    )
-    response = _request_and_wait("POST", url, token, {})
+    response = definition_response
+    if response is None:
+        url = (
+            f"{GRAPH_API}/workspaces/{workspace_id}/ontologies/{ontology_id}/getDefinition"
+        )
+        response = _request_and_wait("POST", url, token, {})
     definition = response.get("definition") if isinstance(response, dict) else None
     if not isinstance(definition, dict):
         raise RuntimeError("Ontology did not return a public definition.")
@@ -516,6 +523,7 @@ def run(
     workspace_id: str,
     ontology_id: str,
     lakehouse_id: str,
+    expected_graph_model_id: str | None = None,
     apply: bool = False,
     verify_only: bool = False,
     fabric_token: str | None = None,
@@ -523,6 +531,10 @@ def run(
     """Dry-run or configure, refresh, and query the Ontology's GraphModel."""
     if apply and verify_only:
         raise ValueError("apply and verify_only are mutually exclusive.")
+    if expected_graph_model_id is not None:
+        expected_graph_model_id = deploy_fabric._validate_uuid(
+            expected_graph_model_id, "FABRIC_GRAPH_MODEL_ID",
+        )
     for label, value in (
         ("workspace_id", workspace_id),
         ("ontology_id", ontology_id),
@@ -584,6 +596,8 @@ def run(
             f"Expected one GraphModel named {graph_model_name!r}, found {len(matches)}."
         )
     graph_model_id = matches[0]["id"]
+    if expected_graph_model_id and str(graph_model_id).casefold() != expected_graph_model_id:
+        raise RuntimeError("The linked GraphModel does not match FABRIC_GRAPH_MODEL_ID; no changes were made.")
     definition_url = (
         f"{GRAPH_API}/workspaces/{workspace_id}/graphModels/{graph_model_id}/getDefinition"
         "?format=json"
@@ -705,9 +719,9 @@ def run(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--workspace-id", required=True)
-    parser.add_argument("--ontology-id", required=True)
-    parser.add_argument("--lakehouse-id", required=True)
+    parser.add_argument("--workspace-id", help="Supply all three target IDs or read them from .env.")
+    parser.add_argument("--ontology-id")
+    parser.add_argument("--lakehouse-id")
     action = parser.add_mutually_exclusive_group()
     action.add_argument(
         "--apply",
@@ -721,10 +735,24 @@ def main() -> int:
     )
     args = parser.parse_args()
     try:
+        env_config.load_env()
+        ids = (args.workspace_id, args.ontology_id, args.lakehouse_id)
+        expected_graph_model_id = None
+        if all(value is None for value in ids):
+            ids = tuple(
+                deploy_fabric._validate_uuid(os.environ.get(key, "").strip(), key)
+                for key in ("FABRIC_WORKSPACE_ID", "FABRIC_ONTOLOGY_ID", "FABRIC_LAKEHOUSE_ID")
+            )
+            require_separate_identity()
+            expected_graph_model_id = os.environ.get("FABRIC_GRAPH_MODEL_ID", "").strip() or None
+        elif not all(ids):
+            parser.error("--workspace-id, --ontology-id, and --lakehouse-id must be supplied together.")
+        workspace_id, ontology_id, lakehouse_id = ids
         result = run(
-            workspace_id=args.workspace_id,
-            ontology_id=args.ontology_id,
-            lakehouse_id=args.lakehouse_id,
+            workspace_id=workspace_id,
+            ontology_id=ontology_id,
+            lakehouse_id=lakehouse_id,
+            expected_graph_model_id=expected_graph_model_id,
             apply=args.apply,
             verify_only=args.verify_only,
         )
