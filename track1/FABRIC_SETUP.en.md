@@ -20,7 +20,7 @@ The integrated script performs these steps in order:
 ## Prerequisites
 
 - Python 3.10+ and Azure CLI.
-- Use `python3 -m tools.run_demo login azure` to sign in as the Fabric demo user configured in `.env`.
+- Use `python3 -m tools.run_demo login azure` for the default Azure/Fabric identity. With a dedicated Fabric B profile, refresh its cache using `python3 -m tools.run_demo login fabric`. For the initial dedicated sign-in, use `python3 -m tools.demo_environment login-fabric`. `login azure` does not refresh the dedicated B cache.
 - For an existing workspace, the operator needs the workspace Contributor role.
 - To create a workspace, the Fabric administrator must allow workspace creation and the operator needs access to the capacity specified by `--capacity-id`. Assign the new workspace to a supported Fabric capacity.
 - OneLake uploads need tokens for the Fabric API and Storage audiences. The script obtains them separately from Azure CLI and neither prints nor saves them.
@@ -51,6 +51,7 @@ python3 track1/upload_fabric_notebooks.py --apply
 - An existing OneLake file with the same name and contents is skipped. Different contents stop the run without an overwrite. If an interrupted upload is an exact prefix of the source file, the script resumes with only the rest.
 - Existing notebooks are skipped by default, even if they reference a different default Lakehouse or contain older code. To replace a notebook definition with the repository version and the new Lakehouse binding, explicitly use `--update-existing-notebooks --apply`. This replaces the whole definition.
 - A partial failure does not delete previously created workspaces, Lakehouses, or uploaded files. Inspect the error, then rerun the same command to reuse matching resources and files.
+- Fabric API GET timeouts retry the read at most three times. POST operations are not automatically replayed. A notebook run or graph refresh may have completed despite a missing response; reconcile the existing job before rerunning.
 
 ## Run all of Track 1 automatically
 

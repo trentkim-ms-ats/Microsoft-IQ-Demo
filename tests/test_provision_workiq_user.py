@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import Mock, call, patch
 from zipfile import ZipFile
 
-from tools import env_config, provision_workiq_user as setup
+from tools import env_config, m365_content, provision_workiq_user as setup
 from tools.provision_workiq_auth import ProvisionError
 
 TENANT = "10000000-0000-0000-0000-000000000001"
@@ -93,6 +93,15 @@ class DemoUserTests(unittest.TestCase):
         self.assertIn(f"IQ_WORKIQ_USER_OID={USER}", self.env.read_text())
         code, result, _ = self.run_setup(self.apply)
         self.assertEqual((code, result["account"]), (0, "reused"))
+        self.assertEqual(len(self.writes), 1)
+
+    def test_single_tenant_user_creation_preserves_exact_confirmation_and_non_admin_checks(self):
+        self.env.write_text(self.env.read_text().replace(f"IQ_AZURE_TENANT_ID={AZURE}", f"IQ_AZURE_TENANT_ID={TENANT}"))
+        code, result, _ = self.run_setup(self.apply)
+        self.assertEqual((code, result["account"]), (0, "created"))
+        code, result, error = self.run_setup(["--apply", "--confirm-tenant", AZURE, "--confirm-user", UPN])
+        self.assertEqual(code, 2)
+        self.assertIn("exact UUID", error)
         self.assertEqual(len(self.writes), 1)
 
     def test_ambiguous_create_preserves_handoff_and_stops_before_replaying(self):
@@ -241,12 +250,61 @@ class DemoSharingTests(unittest.TestCase):
         }
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "sample.docx"
-            original = "<document>approved</document>"
-            path.write_bytes(doc(original))
-            fetch = Mock(return_value=io.BytesIO(doc(original, "server metadata")))
+            original = doc(
+                f'<w:document xmlns:w="{m365_content.W}"><w:body>'
+                '<w:p><w:r><w:t>approved</w:t></w:r></w:p></w:body></w:document>'
+            )
+            path.write_bytes(original)
+            with ZipFile(io.BytesIO(m365_content.Corrections().document(original))) as corrected:
+                body = corrected.read("word/document.xml")
+            fetch = Mock(return_value=io.BytesIO(doc(body, "server metadata")))
             self.assertTrue(setup._same_document_body(remote, path, fetch))
-            fetch.return_value = io.BytesIO(doc("<document>changed</document>", "server metadata"))
+            fetch.return_value = io.BytesIO(doc(body.replace(b"approved", b"changed"), "server metadata"))
             self.assertFalse(setup._same_document_body(remote, path, fetch))
+            fetch.return_value = io.BytesIO(original)
+            self.assertFalse(setup._same_document_body(remote, path, fetch))
+
+    def test_all_samples_accept_exact_publisher_output_without_changing_originals(self):
+        catalog = {item["id"]: item for item in setup.publish_m365._catalog()}
+        remote = {
+            "id": "published-item", "webUrl": "https://workshop.sharepoint.com/sample.docx",
+            "@microsoft.graph.downloadUrl": "https://workshop.sharepoint.com/download",
+        }
+        for sample in setup.SAMPLES.values():
+            with self.subTest(sample=sample):
+                item = catalog[sample]
+                local = setup.publish_m365.DATA_ROOT / item["location"]
+                original = local.read_bytes()
+                with patch.object(setup.publish_m365, "_request", side_effect=[
+                    {"uploadUrl": "https://upload.example.test/document"}, remote,
+                ]) as request:
+                    setup.publish_m365._upload_document(item, {
+                        "sharepoint": {"driveId": "drive", "folders": {item["collection"]: "approved"}},
+                    }, "in-memory-test-token")
+                uploaded = request.call_args.kwargs["raw"]
+                fetch = Mock(return_value=io.BytesIO(uploaded))
+                self.assertTrue(setup._same_document_body(remote, local, fetch))
+                fetch.return_value = io.BytesIO(original)
+                self.assertFalse(setup._same_document_body(remote, local, fetch))
+                self.assertEqual(local.read_bytes(), original)
+
+    def test_sample_sharing_rejects_receipts_for_an_unknown_content_version(self):
+        config = {"tenantId": TENANT, "publisherUpn": ADMIN_UPN, "sharepoint": {}, "onedrive": {}, "teams": {}}
+        for version in (None, "original-archive"):
+            with self.subTest(version=version):
+                state = {
+                    "items": {"SP10": {"completed": True}},
+                    "context": setup.publish_m365._state_context(config),
+                }
+                if version is not None:
+                    state["contentVersion"] = version
+                graph = Mock()
+                with patch.object(setup.publish_m365, "_catalog", return_value=[]), \
+                        patch.object(setup.publish_m365, "_validate_config"), \
+                        patch.object(setup.publish_m365, "_load_state", return_value=state), \
+                        self.assertRaisesRegex(setup.LiveServiceError, "predate the corrected"):
+                    setup._sample_items(graph, config)
+                graph.request.assert_not_called()
 
 
 if __name__ == "__main__":

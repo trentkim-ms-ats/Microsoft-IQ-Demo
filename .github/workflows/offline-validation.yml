@@ -1,0 +1,53 @@
+name: Offline demo validation
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.10', '3.11', '3.12']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+      - name: Install test dependencies
+        run: python -m pip install -r requirements.txt -r track4/mcp/requirements.txt
+      - name: Check immutable data, notebooks and documentation
+        run: python -m tools.run_demo check
+      - name: Run offline regression tests
+        run: |
+          python -m unittest discover -s tests -q
+          python -m unittest discover -s wizard/tests -q
+
+  dependency-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - run: python -m pip install -r requirements.txt -r track4/mcp/requirements.txt
+      - run: python -m pip check
+      - name: Import runtime dependencies without service access
+        run: python -c "import azure.identity, certifi, msal, mssql_python"
+      - run: python -m unittest discover -s tests -q
+      - run: python -m unittest discover -s wizard/tests -q

@@ -1,7 +1,7 @@
 """Provision a dedicated Search service and Track 4 knowledge bases.
 
 The default is a read-free plan. Apply in two stages: Search first, then the
-knowledge bases after the separate M365 tenant app and federation are ready.
+knowledge bases after the configured M365 app and federation are ready.
 """
 
 import argparse
@@ -66,21 +66,35 @@ class Target:
     ontology_source: str
     workiq_kb: str | None
     workiq_source: str | None
+    unified_kb: str | None = None
+    web_source: str | None = None
 
     @classmethod
     def from_environment(cls, *, ontology_only=False):
-        subscription = _uuid(_required("AZURE_OPENAI_SUBSCRIPTION"), "AZURE_OPENAI_SUBSCRIPTION")
-        account_group = _name("AZURE_RESOURCE_GROUP", r"[A-Za-z0-9._()\-]{1,90}")
+        unified = os.environ.get("FOUNDRY_IQ_UNIFIED_KNOWLEDGE_BASE", "").strip()
+        if unified and ontology_only:
+            raise ValueError("Unified knowledge must prepare Work/Fabric/Web together, not an Ontology-only base.")
+        subscription = auth.search_subscription()
+        split = auth.search_uses_fabric()
+        account_group = _name("IQ_KB_MODEL_RESOURCE_GROUP" if split else "AZURE_RESOURCE_GROUP",
+                              r"[A-Za-z0-9._()\-]{1,90}")
         group = os.environ.get("IQ_SEARCH_RESOURCE_GROUP", "").strip() or account_group
         if not re.fullmatch(r"[A-Za-z0-9._()\-]{1,90}", group):
             raise ValueError("IQ_SEARCH_RESOURCE_GROUP has an invalid resource name.")
         model_subscription = os.environ.get("IQ_KB_MODEL_SUBSCRIPTION", "").strip() or subscription
         model_group = os.environ.get("IQ_KB_MODEL_RESOURCE_GROUP", "").strip() or account_group
-        model_account = os.environ.get("IQ_KB_MODEL_ACCOUNT", "").strip() or _required("AZURE_AI_ACCOUNT_NAME")
+        model_account = (os.environ.get("IQ_KB_MODEL_ACCOUNT", "").strip()
+                         or _required("IQ_KB_MODEL_ACCOUNT" if split else "AZURE_AI_ACCOUNT_NAME"))
         if not re.fullmatch(r"[A-Za-z0-9._()\-]{1,90}", model_group):
             raise ValueError("IQ_KB_MODEL_RESOURCE_GROUP has an invalid resource name.")
         if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", model_account):
             raise ValueError("IQ_KB_MODEL_ACCOUNT has an invalid resource name.")
+        ontology_kb = (os.environ.get("FOUNDRY_IQ_KNOWLEDGE_BASE", "").strip() if unified else
+                       _name("FOUNDRY_IQ_KNOWLEDGE_BASE", r"[a-z0-9][a-z0-9_-]{0,127}"))
+        workiq_kb = None
+        if not ontology_only:
+            workiq_kb = (os.environ.get("FOUNDRY_IQ_WORKIQ_KNOWLEDGE_BASE", "").strip() if unified else
+                         _name("FOUNDRY_IQ_WORKIQ_KNOWLEDGE_BASE", r"[a-z0-9][a-z0-9_-]{0,127}"))
         target = cls(
             subscription,
             group,
@@ -92,17 +106,27 @@ class Target:
             _name("IQ_KB_MODEL_DEPLOYMENT", r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}"),
             _uuid(_required("FABRIC_WORKSPACE_ID"), "FABRIC_WORKSPACE_ID"),
             _uuid(_required("FABRIC_ONTOLOGY_ID"), "FABRIC_ONTOLOGY_ID"),
-            _name("FOUNDRY_IQ_KNOWLEDGE_BASE", r"[a-z0-9][a-z0-9_-]{0,127}"),
+            ontology_kb,
             _name("FOUNDRY_IQ_ONTOLOGY_SOURCE", r"[a-z0-9][a-z0-9_-]{0,127}"),
-            None if ontology_only else _name("FOUNDRY_IQ_WORKIQ_KNOWLEDGE_BASE", r"[a-z0-9][a-z0-9_-]{0,127}"),
+            workiq_kb,
             None if ontology_only else _name("FOUNDRY_IQ_WORKIQ_SOURCE", r"[a-z0-9][a-z0-9_-]{0,127}"),
+            (_name("FOUNDRY_IQ_UNIFIED_KNOWLEDGE_BASE", r"[a-z0-9][a-z0-9_-]{0,127}")
+             if unified else None),
+            (_name("FOUNDRY_IQ_WEB_SOURCE", r"[a-z0-9][a-z0-9_-]{0,127}")
+             if unified else None),
         )
         if len(target.search) > 60:
             raise ValueError("IQ_SEARCH_NAME must be at most 60 characters.")
         if target.location != "eastus":
             raise ValueError("IQ_SEARCH_LOCATION must be eastus, the verified demo region.")
-        if target.ontology_kb == target.workiq_kb or target.ontology_source == target.workiq_source:
+        if ((not unified and target.ontology_kb == target.workiq_kb)
+                or target.ontology_source == target.workiq_source):
             raise ValueError("Ontology and Work IQ require different knowledge bases and sources.")
+        if target.unified_kb:
+            if target.unified_kb in {target.ontology_kb, target.workiq_kb}:
+                raise ValueError("Use a new unified knowledge base name; existing dedicated bases are preserved.")
+            if target.web_source in {target.ontology_source, target.workiq_source}:
+                raise ValueError("The Web knowledge source must have a distinct name.")
         endpoint = os.environ.get("FOUNDRY_IQ_SEARCH_ENDPOINT", "").strip().rstrip("/")
         if endpoint and endpoint != target.endpoint:
             raise ValueError("FOUNDRY_IQ_SEARCH_ENDPOINT differs from the selected Search service.")
@@ -135,6 +159,8 @@ class Target:
             "ontology": self.ontology, "ontologyKnowledgeBase": self.ontology_kb,
             "ontologySource": self.ontology_source, "workIQKnowledgeBase": self.workiq_kb,
             "workIQSource": self.workiq_source,
+            "unifiedKnowledgeBase": self.unified_kb, "webSource": self.web_source,
+            "retrievalMode": "unified" if self.unified_kb else "legacy-separated",
             "costWarning": "Search Basic, model inference, and Work IQ incur charges.",
         }
 
@@ -162,6 +188,7 @@ def _arm_url(path, version=SEARCH_API):
 
 
 def _validate_fabric(identity, target):
+    identity = auth.ontology_identity(identity)
     token = identity.token(resource="https://api.fabric.microsoft.com")
     item = live_demo._json_request(
         f"https://api.fabric.microsoft.com/v1/workspaces/{target.workspace}/items/{target.ontology}",
@@ -218,14 +245,15 @@ def _verify_service(target, service):
     return principal
 
 
-def _ensure_role(target, scope, principal, role, principal_type):
+def _ensure_role(target, scope, principal, role, principal_type, identity=None):
     subscription = target.model_subscription if scope == target.account_id else target.subscription
     scoped = ("--subscription", subscription, "--scope", scope)
+    cli = identity.cli if identity is not None else auth.cli_json
 
     def assigned():
-        roles = auth.cli_json(
+        roles = cli(
             "role", "assignment", "list", *scoped,
-            "--assignee", principal, "--fill-principal-name", "false",
+            "--assignee-object-id", principal, "--fill-principal-name", "false",
         )
         return any(
             str(row.get("scope", "")).casefold() == scope.casefold()
@@ -237,7 +265,7 @@ def _ensure_role(target, scope, principal, role, principal_type):
 
     if assigned():
         return
-    auth.cli_json(
+    cli(
         "role", "assignment", "create", *scoped, "--role", role, "--assignee-object-id", principal,
         "--assignee-principal-type", principal_type,
     )
@@ -249,6 +277,8 @@ def _ensure_role(target, scope, principal, role, principal_type):
 def provision_search(target, identity):
     if "@" not in identity.account:
         raise ValueError("Search provisioning requires the selected Azure user.")
+    if target.unified_kb and _uuid(_required("IQ_M365_TENANT_ID"), "M365 tenant") != identity.tenant:
+        raise ValueError("Unified Search must be provisioned in the M365 tenant; no cross-tenant resource is created.")
     token = identity.token(scope=f"{ARM}/.default", subscription=target.subscription)
     principal = _uuid(auth.token_claims(token).get("oid"), "Azure user object ID")
     _validate_fabric(identity, target)
@@ -298,9 +328,9 @@ def provision_search(target, identity):
             raise ValueError("Search is still provisioning; rerun the same stage to resume.")
         time.sleep(10)
     managed = _verify_service(target, service)
-    _ensure_role(target, target.search_id, principal, "Search Service Contributor", "User")
-    _ensure_role(target, target.search_id, principal, "Search Index Data Reader", "User")
-    _ensure_role(target, target.account_id, managed, "Cognitive Services OpenAI User", "ServicePrincipal")
+    _ensure_role(target, target.search_id, principal, "Search Service Contributor", "User", identity)
+    _ensure_role(target, target.search_id, principal, "Search Index Data Reader", "User", identity)
+    _ensure_role(target, target.account_id, managed, "Cognitive Services OpenAI User", "ServicePrincipal", identity)
     return {"principalId": managed, "endpoint": target.endpoint, "model": model}
 
 
@@ -316,6 +346,13 @@ def _definition_subset(actual, expected):
     return actual == expected
 
 
+def unrestricted_web_parameters(parameters):
+    return (
+        isinstance(parameters, dict) and set(parameters) <= {"domains"}
+        and parameters.get("domains") is None
+    )
+
+
 def _ensure_definition(endpoint, collection, body, token):
     url = f"{endpoint}/{collection}('{body['name']}')?api-version={foundry_ontology.API_VERSION}"
     existing = _optional(url, token)
@@ -326,6 +363,14 @@ def _ensure_definition(endpoint, collection, body, token):
             extra_headers={"If-None-Match": "*", "Prefer": "return=representation"},
         )
         existing = live_demo._json_request(url, token=token, no_redirect=True)
+    if (
+        collection == "knowledgesources" and body.get("kind") == "web"
+        and body.get("webParameters") == {"domains": None}
+        and isinstance(existing, dict)
+        and unrestricted_web_parameters(existing.get("webParameters"))
+    ):
+        # Search can omit the nullable domains field on readback.
+        existing = existing | {"webParameters": {"domains": None}}
     if not _definition_subset(existing, body):
         raise ValueError(f"Existing {collection} definition {body['name']} differs; refusing to overwrite it.")
     if collection == "knowledgebases":
@@ -365,11 +410,22 @@ def _knowledge_base(kb, source, model):
     }
 
 
+def _web_source(target):
+    return {"name": target.web_source, "kind": "web", "webParameters": {"domains": None}}
+
+
 def knowledge_definitions(target, model, tenant, app_id, credential_id):
-    if not (target.workiq_kb and target.workiq_source):
+    if not target.workiq_source or (not target.unified_kb and not target.workiq_kb):
         raise ValueError("Set the separate Work IQ knowledge base and source names.")
     ontology = _ontology_source(target)
     workiq = _workiq_source(target.workiq_source, tenant, app_id, credential_id)
+    if target.unified_kb:
+        if not target.web_source:
+            raise ValueError("Set FOUNDRY_IQ_WEB_SOURCE for unified retrieval.")
+        sources = [ontology, workiq, _web_source(target)]
+        base = _knowledge_base(target.unified_kb, ontology, model)
+        base["knowledgeSources"] = [{"name": source["name"]} for source in sources]
+        return sources, [base]
     return [ontology, workiq], [
         _knowledge_base(target.ontology_kb, ontology, model),
         _knowledge_base(target.workiq_kb, workiq, model),
@@ -380,8 +436,6 @@ def workiq_tenant(identity):
     if os.environ.get("IQ_WORKIQ_PREVIEW_ACK") != "acknowledged":
         raise ValueError("Review Work IQ Preview governance and set IQ_WORKIQ_PREVIEW_ACK=acknowledged.")
     tenant = _uuid(_required("IQ_M365_TENANT_ID"), "IQ_M365_TENANT_ID")
-    if tenant == identity.tenant:
-        raise ValueError("Work IQ must use the separately configured Microsoft 365 tenant.")
     return tenant
 
 
@@ -405,11 +459,15 @@ def _ensure_pair(target, identity, source, base):
 
 
 def ensure_ontology(target, identity, model):
+    if target.unified_kb:
+        raise ValueError("Unified retrieval must prepare all three sources together; no dedicated Ontology KB is created.")
     source = _ontology_source(target)
     return _ensure_pair(target, identity, source, _knowledge_base(target.ontology_kb, source, model))
 
 
 def ensure_workiq(target, identity, model, approved_app, credential_id):
+    if target.unified_kb:
+        return ensure_unified(target, identity, model, approved_app, credential_id)
     tenant = workiq_tenant(identity)
     if approved_app.tenant != tenant or approved_app.endpoint != target.endpoint:
         raise ValueError("The approved Work IQ app must match the selected M365 tenant and Search target.")
@@ -419,8 +477,28 @@ def ensure_workiq(target, identity, model, approved_app, credential_id):
     return _ensure_pair(target, identity, source, _knowledge_base(approved_app.knowledge_base, source, model))
 
 
+def ensure_unified(target, identity, model, approved_app, credential_id):
+    tenant = workiq_tenant(identity)
+    if (
+        not target.unified_kb or approved_app.knowledge_base != target.unified_kb
+        or approved_app.source != target.workiq_source
+        or approved_app.tenant != tenant or approved_app.endpoint != target.endpoint
+        or identity.tenant != tenant
+    ):
+        raise ValueError("Unified knowledge requires the approved app, Fabric/Search and M365 in the same tenant.")
+    sources, bases = knowledge_definitions(target, model, tenant, approved_app.app_id, credential_id)
+    token = foundry_ontology._token(identity)
+    changed = False
+    for collection, definitions in (("knowledgesources", sources), ("knowledgebases", bases)):
+        for definition in definitions:
+            changed = _ensure_definition(target.endpoint, collection, definition, token) or changed
+    return "applied" if changed else "reused"
+
+
 def provision_knowledge(target, identity):
     tenant = workiq_tenant(identity)
+    if target.unified_kb and tenant != identity.tenant:
+        raise ValueError("Unified Work/Fabric/Web knowledge requires the single M365/Search tenant.")
     app_id = _required("IQ_WORKIQ_APP_ID")
     credential_id = _required("IQ_WORKIQ_FEDERATED_CREDENTIAL_ID")
     _, model = verify_knowledge_service(target, identity)
@@ -439,7 +517,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--stage", choices=("search", "knowledge"), required=True)
     parser.add_argument("--apply", action="store_true", help="Apply this stage; may create billable resources.")
-    parser.add_argument("--confirm-tenant", help="Exact Azure tenant UUID; required for --apply.")
+    parser.add_argument("--confirm-tenant", help="Exact selected Search tenant UUID; required for --apply.")
     args = parser.parse_args(argv)
     try:
         from tools import env_config
@@ -448,9 +526,9 @@ def main(argv=None):
         target = Target.from_environment()
         result = {"mode": "plan", "stage": args.stage, "target": target.plan()}
         if args.apply:
-            identity = auth.require_separate_identity()
+            identity = auth.require_search_identity()
             if args.confirm_tenant != identity.tenant:
-                raise ValueError("Pass --confirm-tenant with the exact Azure tenant ID.")
+                raise ValueError("Pass --confirm-tenant with the exact Search tenant ID.")
             if args.stage == "search":
                 details = provision_search(target, identity)
                 written = env_config.write_env_defaults(

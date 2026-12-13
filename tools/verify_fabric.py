@@ -1,43 +1,16 @@
 """Compare the Track 1 Lakehouse and graph with the demo contract (read only)."""
 
+import argparse
 import json
-import math
 import sqlite3
 import sys
 from collections import Counter
-from decimal import Decimal
 
-from tools import azure_demo_auth as auth, env_config, fabric_graph, live_demo
+from tools import azure_demo_auth as auth, env_config, fabric_graph, live_demo, sql_runtime
 from tools.run_track4_demo import _fabric_ready
 from track1 import workshop
-
-METRIC_KEYS = {
-    "Q1": ("campaign_id",), "Q2": ("delayed",), "Q3": ("promotion_type",),
-    "Q4": ("has_stockout_product",), "Q5": ("channel_name", "customer_tier", "return_reason"),
-}
+from tools.metric_contract import METRIC_KEYS, metrics_match as _metrics_match
 SERVICE_ERRORS = (ValueError, OSError, live_demo.LiveServiceError)
-
-
-def _metrics_match(scenario, expected, actual):
-    def key(row):
-        return tuple(row[name] for name in METRIC_KEYS[scenario])
-
-    if len(expected) != len(actual) or any(row.keys() != expected[0].keys() for row in actual):
-        return False
-    index = {key(row): row for row in actual}
-    if len(index) != len(actual) or set(index) != {key(row) for row in expected}:
-        return False
-
-    def equal(value, received):
-        return value == received or (
-            isinstance(value, float) and isinstance(received, (int, float, Decimal))
-            and math.isclose(value, received, rel_tol=0, abs_tol=1e-8)
-        )
-
-    return all(
-        equal(value, index[key(row)][column])
-        for row in expected for column, value in row.items()
-    )
 
 
 def _verify_tables(identity, target, report):
@@ -72,7 +45,7 @@ def _verify_metrics(identity, target, report):
 def verify():
     report = {"mode": "live-read-only", "status": "incomplete", "tables": {}, "sql": {}, "gql": {}, "errors": {}}
     try:
-        identity = auth.require_separate_identity()
+        identity = auth.require_fabric_identity()
         identity.verify_cli()
     except SERVICE_ERRORS as error:
         return report | {"status": "blocked", "errors": {"identity": str(error)}}
@@ -114,7 +87,9 @@ def verify():
     return report
 
 
-def main():
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.parse_args(argv)
     try:
         env_config.load_env()
     except env_config.EnvConfigError as error:
@@ -126,4 +101,4 @@ def main():
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(sql_runtime.run(main))

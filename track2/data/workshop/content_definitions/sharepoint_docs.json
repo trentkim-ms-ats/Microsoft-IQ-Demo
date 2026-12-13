@@ -11,7 +11,7 @@
       "마케팅 리드"
     ],
     "status": "Final",
-    "acl": "Workshop-Participants",
+    "collection": "General",
     "keywords": [
       "SummerPush",
       "Social",
@@ -60,7 +60,7 @@
       "그로스 분석가"
     ],
     "status": "Final",
-    "acl": "Workshop-Participants",
+    "collection": "General",
     "keywords": [
       "SummerPush",
       "결제 실패",
@@ -108,7 +108,7 @@
       "마케팅 리드"
     ],
     "status": "Final",
-    "acl": "Workshop-Participants",
+    "collection": "General",
     "keywords": [
       "BackToSchool",
       "OnlineMall",
@@ -158,7 +158,7 @@
       "CRM 리드"
     ],
     "status": "Final",
-    "acl": "Workshop-Participants",
+    "collection": "General",
     "keywords": [
       "VIPRetention",
       "Platinum",
@@ -207,7 +207,7 @@
       "재무 분석 리드"
     ],
     "status": "Final",
-    "acl": "Workshop-Participants",
+    "collection": "General",
     "keywords": [
       "FlashWeek",
       "Percent",
@@ -257,7 +257,7 @@
       "물류 운영 리드"
     ],
     "status": "Draft",
-    "acl": "Workshop-Participants",
+    "collection": "General",
     "keywords": [
       "배송 지연",
       "VIPRetention",
@@ -306,7 +306,7 @@
       "재고 운영 리드"
     ],
     "status": "Final",
-    "acl": "Workshop-Participants",
+    "collection": "General",
     "keywords": [
       "UltraBook 15",
       "S09003",
@@ -355,7 +355,7 @@
       "재무 분석 리드"
     ],
     "status": "Final",
-    "acl": "Workshop-Participants",
+    "collection": "General",
     "keywords": [
       "Percent",
       "Amount",
@@ -403,7 +403,7 @@
       "그로스 분석가"
     ],
     "status": "Final",
-    "acl": "Workshop-Participants",
+    "collection": "General",
     "keywords": [
       "Platinum",
       "MobileApp",
@@ -450,7 +450,7 @@
       "결제 플랫폼 리드"
     ],
     "status": "Final",
-    "acl": "Workshop-Participants",
+    "collection": "General",
     "keywords": [
       "결제 실패",
       "RetrySuccess",
@@ -497,8 +497,8 @@
       "임채원",
       "데이터 품질 리드"
     ],
-    "status": "Restricted",
-    "acl": "Workshop-Data-Stewards",
+    "status": "Reviewed",
+    "collection": "DataQuality",
     "keywords": [
       "PAY90001",
       "T90001",
@@ -547,7 +547,7 @@
       "CDO"
     ],
     "status": "Final",
-    "acl": "Workshop-Leaders",
+    "collection": "Leadership",
     "keywords": [
       "BackToSchool",
       "AeroPhone X",
@@ -574,7 +574,7 @@
       [
         "결정 요청",
         [
-          "핵심 상품 노출 제한, 배송 약속 변경, RetrySuccess 지표 분리, 제한 문서 ACL 확인을 승인한다."
+          "핵심 상품 노출 제한, 배송 약속 변경, RetrySuccess 지표 분리를 승인한다."
         ]
       ],
       [
@@ -597,7 +597,7 @@
       "그로스 분석가"
     ],
     "status": "Final",
-    "acl": "Workshop-Participants",
+    "collection": "General",
     "keywords": [
       "ChangedMind",
       "Damaged",
@@ -648,7 +648,7 @@
       "재고 운영 리드"
     ],
     "status": "Final",
-    "acl": "Workshop-Participants",
+    "collection": "General",
     "keywords": [
       "ComfyChair Home",
       "DailyTee Cotton",
@@ -695,7 +695,7 @@
       "마케팅 리드"
     ],
     "status": "Final",
-    "acl": "Workshop-Participants",
+    "collection": "General",
     "keywords": [
       "DailyTee Cotton",
       "NotAsDescribed",

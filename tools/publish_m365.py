@@ -12,6 +12,9 @@ import urllib.request
 from email import policy
 from email.parser import BytesParser
 from pathlib import Path
+from xml.etree.ElementTree import ParseError
+from xml.parsers.expat import ExpatError
+from zipfile import BadZipFile
 
 if os.name == "nt":
     import msvcrt
@@ -19,6 +22,7 @@ else:
     import fcntl
 
 from tools.demo_tls import create_https_context
+from tools import m365_content
 from tools.live_demo import GRAPH_API, LiveServiceError, _read_json
 from tools.m365_auth import publisher_profile, publisher_token
 
@@ -113,7 +117,7 @@ def _catalog():
 
 def _messages():
     messages = _read_json("track2/data/workshop/generated/outlook/messages.json")
-    by_id = {item["id"]: item for item in messages}
+    by_id = {item["id"]: item for item in m365_content.Corrections().messages(messages)}
     if len(by_id) != len(messages):
         raise LiveServiceError("Track2 Outlook data contains duplicate message IDs.")
     return by_id
@@ -121,7 +125,7 @@ def _messages():
 
 def _threads():
     threads = _read_json("track2/data/workshop/generated/teams/threads.json")
-    return threads
+    return m365_content.Corrections().threads(threads)
 
 
 def _validate_config(config, catalog):
@@ -140,22 +144,22 @@ def _validate_config(config, catalog):
             not isinstance(target, dict)
             or not isinstance(target.get("driveId"), str)
             or not target["driveId"].strip()
-            or not isinstance(target.get("aclFolders"), dict)
+            or not isinstance(target.get("folders"), dict)
         ):
             raise LiveServiceError(
-                f"Publisher config requires {name}.driveId and per-ACL aclFolders."
+                f"Publisher config requires {name}.driveId and a document folders map."
             )
-    required_acl = {
-        item["acl"] for item in catalog if item["source"] in {"SharePoint", "OneDrive"}
+    required_collections = {
+        item["collection"] for item in catalog if item["source"] in {"SharePoint", "OneDrive"}
     }
     for source, target in (("SharePoint", sharepoint), ("OneDrive", onedrive)):
-        missing = required_acl - set(target["aclFolders"])
+        missing = required_collections - set(target["folders"])
         if missing:
             raise LiveServiceError(
-                f"Publisher config lacks {source} folders for ACL labels: "
+                f"Publisher config lacks {source} folders for content collections: "
                 f"{', '.join(sorted(missing))}"
             )
-        for folder in target["aclFolders"].values():
+        for folder in target["folders"].values():
             if not isinstance(folder, str) or folder.startswith("/") or ".." in Path(folder).parts:
                 raise LiveServiceError(f"Invalid configured {source} folder path.")
     if (
@@ -214,6 +218,12 @@ def _validate_state_context(config, state, *, allow_legacy=False):
             )
     elif state["context"] != _state_context(config):
         raise LiveServiceError("Publication state belongs to different tenant, publisher, or targets.")
+    if not allow_legacy and state["items"] and state.get("contentVersion") != m365_content.VERSION:
+        raise LiveServiceError(
+            "Publication receipts predate the corrected content version. Preserve them; do not delete "
+            "state or automatically resend mail/Teams. Reconcile the existing targets and approve "
+            "a separate corrected publication as described in track2/README.md."
+        )
 
 
 def _record(state, key, result):
@@ -236,6 +246,7 @@ def _publish_with_lock(config, catalog, token, publisher):
             state = _load_state()
             _validate_state_context(config, state)
             state.setdefault("context", _state_context(config))
+            state["contentVersion"] = m365_content.VERSION
             return publish(config, catalog, token, publisher, state)
         finally:
             if os.name == "nt":
@@ -250,11 +261,14 @@ def _encoded_path(path):
 
 
 def _upload_document(item, config, token):
+    content = m365_content.Corrections().document((DATA_ROOT / item["location"]).read_bytes())
+    if len(content) >= 60 * 1024 * 1024:
+        raise LiveServiceError(f"File {item['id']} exceeds the single-chunk upload limit.")
     source_key = item["source"].casefold()
     target = config[source_key]
-    acl_folder = target["aclFolders"][item["acl"]].strip("/")
+    folder = target["folders"][item["collection"]].strip("/")
     filename = Path(item["location"]).name
-    path = "/".join(part for part in (acl_folder, filename) if part)
+    path = "/".join(part for part in (folder, filename) if part)
     url = (
         f"{GRAPH_API}/drives/{urllib.parse.quote(target['driveId'], safe='')}"
         f"/root:/{_encoded_path(path)}:/createUploadSession"
@@ -268,9 +282,6 @@ def _upload_document(item, config, token):
     upload_url = session.get("uploadUrl")
     if not upload_url:
         raise LiveServiceError(f"Graph did not create an upload session for {item['id']}.")
-    content = (DATA_ROOT / item["location"]).read_bytes()
-    if len(content) >= 60 * 1024 * 1024:
-        raise LiveServiceError(f"File {item['id']} exceeds the single-chunk upload limit.")
     final = _request(
         upload_url,
         method="PUT",
@@ -290,7 +301,7 @@ def _upload_document(item, config, token):
 
 
 def workshop_subject(source):
-    return f"[IQ Workshop {source['id']} | {source['thread']}] {source['subject']}"
+    return f"[IQ Workshop {source['id']} | {source['thread']} | {m365_content.VERSION}] {source['subject']}"
 
 
 def _send_mail(item, messages, publisher, token):
@@ -400,6 +411,9 @@ def build_plan(catalog):
 
 
 def publish(config, catalog, token, publisher, state):
+    m365_content.validate()
+    _validate_state_context(config, state)
+    state["contentVersion"] = m365_content.VERSION
     messages = _messages()
     threads = {thread["id"]: thread for thread in _threads()}
     outcomes = {"published": [], "skipped": []}
@@ -432,11 +446,14 @@ def main():
     try:
         config = json.loads(args.config.read_text(encoding="utf-8"))
         catalog = _catalog()
+        m365_content.validate()
         _validate_config(config, catalog)
         plan = build_plan(catalog)
         if not args.apply:
-            print(json.dumps({"mode": "write-plan", "writePlan": plan}, indent=2))
-            print("No Microsoft 365 data was written. Review the target ACLs before --apply.")
+            print(json.dumps({
+                "mode": "write-plan", "contentVersion": m365_content.VERSION, "writePlan": plan,
+            }, indent=2))
+            print("No Microsoft 365 data was written. Review the configured targets before --apply.")
             return 0
         if args.confirm_tenant != config["tenantId"]:
             raise LiveServiceError(
@@ -447,12 +464,13 @@ def main():
         outcomes = _publish_with_lock(config, catalog, token, publisher)
         print(json.dumps({
             "executionMode": "live",
+            "contentVersion": m365_content.VERSION,
             "publisher": publisher,
             "plan": plan,
             "outcomes": outcomes,
             "stateFile": str(STATE_PATH.relative_to(ROOT)),
         }, ensure_ascii=False, indent=2))
-    except (OSError, json.JSONDecodeError, KeyError, LiveServiceError) as error:
+    except (OSError, ValueError, KeyError, BadZipFile, ExpatError, ParseError, LiveServiceError) as error:
         print(f"M365 publish failed: {error}", file=sys.stderr)
         return 1
     return 0

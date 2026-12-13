@@ -12,9 +12,10 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from urllib.parse import quote, urlsplit
+from xml.parsers.expat import ExpatError
 from zipfile import BadZipFile, ZipFile
 
-from tools import demo_tls, env_config, m365_auth, provision_m365, publish_m365
+from tools import demo_tls, env_config, m365_auth, m365_content, provision_m365, publish_m365
 from tools import provision_workiq_auth as workiq
 from tools.live_demo import LiveServiceError
 from tools.provision_workiq_auth import ProvisionError, _id, _upn
@@ -26,6 +27,15 @@ CREATE_SCOPES = {"User.Create", "User.ReadWrite.All", "Directory.ReadWrite.All"}
 LICENSE_SCOPES = {"LicenseAssignment.ReadWrite.All", "User.ReadWrite.All", "Directory.ReadWrite.All"}
 PUBLISHER_SCOPES = {"User.Read", "Files.ReadWrite.All"}
 SHAREPOINT_PLANS = {"SHAREPOINTSTANDARD", "SHAREPOINTENTERPRISE"}
+
+
+def administrator_scopes(*, assign_license=False, reuse_user=False):
+    scopes = {"User.Read", "Directory.Read.All"}
+    if not reuse_user or assign_license:
+        scopes.add("User.ReadWrite.All")
+    if assign_license:
+        scopes.add("LicenseAssignment.ReadWrite.All")
+    return scopes
 
 
 def _required(key):
@@ -189,9 +199,10 @@ def _same_document_body(remote, local_path, fetch):
     if (web.scheme != "https" or download.scheme != "https" or web.netloc != download.netloc
             or not re.fullmatch(r"[a-z0-9-]+\.sharepoint\.com", download.netloc, re.IGNORECASE)):
         raise ProvisionError("Unexpected SharePoint download host.")
-    # SharePoint injects package metadata; the workshop's Word body must still match.
+    # Compare the publisher's corrected body, ignoring SharePoint package metadata.
     try:
-        with ZipFile(local_path) as local, fetch(download.geturl(), timeout=30) as response:
+        corrected = m365_content.Corrections().document(local_path.read_bytes())
+        with ZipFile(io.BytesIO(corrected)) as local, fetch(download.geturl(), timeout=30) as response:
             expected = local.read("word/document.xml")
             limit = 1024 * 1024
             payload = response.read(limit + 1)
@@ -204,7 +215,7 @@ def _same_document_body(remote, local_path, fetch):
         raise ProvisionError(f"SharePoint sample download returned HTTP {error.code}.") from None
     except TimeoutError:
         raise ProvisionError("SharePoint sample download timed out.") from None
-    except (OSError, KeyError, BadZipFile):
+    except (OSError, KeyError, BadZipFile, ExpatError):
         raise ProvisionError("Could not read the SharePoint sample as a Word document.") from None
 
 
@@ -212,25 +223,22 @@ def _sample_items(graph, config):
     catalog = publish_m365._catalog()
     publish_m365._validate_config(config, catalog)
     state = publish_m365._load_state()
-    publish_m365._validate_state_context(config, state, allow_legacy=True)
+    publish_m365._validate_state_context(config, state)
     opener = urllib.request.build_opener(
         urllib.request.HTTPSHandler(context=demo_tls.create_https_context()), workiq._NoRedirect(),
     )
     targets = {}
     target = config["sharepoint"]
-    acl = "Workshop-Participants"
-    folder = provision_m365.ACL_FOLDERS[acl]
-    if target["aclFolders"][acl] != folder:
-        raise ProvisionError("Work IQ sharing requires the Track 2 SharePoint Participants folder.")
     by_id = {item["id"]: item for item in catalog}
     for sample in SAMPLES.values():
         item = by_id.get(sample, {})
         receipt = state["items"].get(sample, {})
-        if (item.get("source") != "SharePoint" or item.get("acl") != acl
+        if (item.get("source") != "SharePoint"
                 or not isinstance(receipt, dict) or receipt.get("completed") is not True
                 or receipt.get("source") != "SharePoint" or not receipt.get("id") or not receipt.get("webUrl")):
-            raise ProvisionError(f"{sample} requires an existing Participants SharePoint publication receipt.")
+            raise ProvisionError(f"{sample} requires an existing SharePoint publication receipt.")
         local = publish_m365.DATA_ROOT / item["location"]
+        folder = target["folders"][item["collection"]]
         remote = graph.request("GET", "/" + _drive_target(target, f"{folder}/{local.name}"))
         if (remote.get("id") != receipt["id"] or remote.get("name") != local.name
                 or (remote.get("parentReference") or {}).get("driveId") != target["driveId"]
@@ -238,7 +246,7 @@ def _sample_items(graph, config):
             raise ProvisionError(f"{sample} no longer matches its published workshop file; no shares were attempted.")
         try:
             if not _same_document_body(remote, local, opener.open):
-                raise ProvisionError("The live file and local workshop document bodies differ.")
+                raise ProvisionError("The live file and current corrected workshop document bodies differ.")
         except ProvisionError as error:
             raise ProvisionError(f"{sample}: {error} No shares were attempted.") from None
         targets[sample] = f"/drives/{quote(target['driveId'], safe='')}/items/{quote(receipt['id'], safe='')}"
@@ -247,25 +255,18 @@ def _sample_items(graph, config):
     return targets
 
 
-def _site_login_matches(identity, upn):
-    login = ((identity or {}).get("siteUser") or {}).get("loginName") or ""
-    return login.casefold() == f"i:0#.f|membership|{upn}"
-
-
 def _read_share(graph, path, user_id, upn):
     permissions = graph.collection(path + "/permissions")
     matching = [
         p for p in permissions
         if provision_m365._has_user_permission(p, user_id, upn)
-        or _site_login_matches(p.get("grantedToV2"), upn)
-        or any(_site_login_matches(i, upn) for i in (p.get("grantedToIdentitiesV2") or []))
     ]
     if not matching:
         return None
     identity = matching[0].get("grantedToV2") or {}
     directory_id = (identity.get("user") or {}).get("id")
     # SharePoint can return only the site membership claim, without an Entra user facet.
-    exact_user = directory_id == user_id or (not directory_id and _site_login_matches(identity, upn))
+    exact_user = directory_id == user_id or (not directory_id and provision_m365._site_login_matches(identity, upn))
     if (
         len(matching) != 1
         or not exact_user or not matching[0].get("id")
@@ -332,17 +333,25 @@ def main(argv=None):
         original_env = dict(os.environ)
         env_config.load_env()
         tenant = _id(_required("IQ_M365_TENANT_ID"), "M365 tenant")
-        azure = _id(_required("IQ_AZURE_TENANT_ID"), "Azure tenant")
-        if tenant == azure or (args.apply and args.confirm_tenant != tenant):
-            raise ProvisionError("Use the isolated M365 tenant and pass its exact UUID to confirm apply.")
+        _id(_required("IQ_AZURE_TENANT_ID"), "Azure tenant")
+        if args.apply and args.confirm_tenant != tenant:
+            raise ProvisionError("Pass the configured M365 tenant's exact UUID to confirm apply.")
         admin = _upn(
             os.environ.get("IQ_WORKIQ_ADMIN_ACCOUNT", "").strip() or _required("IQ_M365_ADMIN_ACCOUNT"),
             "M365 administrator",
         )
         cache = (os.environ.get("IQ_WORKIQ_AZURE_CONFIG_DIR") or os.environ.get("IQ_M365_ADMIN_AZURE_CONFIG_DIR")
                  or str(Path.home() / ".azure-iq-m365-admin"))
-        graph = (workiq._graph_from_token(admin_token, tenant, read_only=not args.apply) if admin_token is not None
-                 else workiq._cached_admin_graph(tenant, admin, cache, read_only=not args.apply))
+        if admin_token is not None:
+            graph = workiq._graph_from_token(admin_token, tenant, read_only=not args.apply)
+        elif args.apply and (client := os.environ.get("IQ_WORKIQ_PROVISIONING_CLIENT_ID", "").strip()):
+            scopes = administrator_scopes(
+                assign_license=bool(args.license_sku),
+                reuse_user=bool(os.environ.get("IQ_WORKIQ_ACCOUNT") and os.environ.get("IQ_WORKIQ_USER_OID")),
+            )
+            graph = workiq._approved_admin_graph(tenant, admin, client, scopes)
+        else:
+            graph = workiq._cached_admin_graph(tenant, admin, cache, read_only=not args.apply)
         admin_id = workiq._verify_admin(graph, tenant, admin)
         default_upn = _demo_upn(graph, tenant)
         upn = _upn(os.environ.get("IQ_WORKIQ_ACCOUNT") or default_upn, "IQ_WORKIQ_ACCOUNT")

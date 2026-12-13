@@ -34,7 +34,7 @@ def configure_deployment(args):
     if not all(selected):
         raise ValueError("Provide --resource-group, --account and --deployment together.")
     if not args.subscription:
-        raise ValueError("Use --subscription with resource discovery in the separate Azure tenant.")
+        raise ValueError("Use --subscription with resource discovery in the pinned Azure context.")
     os.environ["AZURE_OPENAI_MODEL"] = args.deployment
     os.environ["AZURE_RESOURCE_GROUP"] = args.resource_group
     os.environ["AZURE_AI_ACCOUNT_NAME"] = args.account

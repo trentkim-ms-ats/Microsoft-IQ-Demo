@@ -45,6 +45,8 @@ jobs:
           python-version: '3.11'
       - name: Validate the public query catalog
         run: python -m tools.run_track3_daily_briefing --profile "$WEBIQ_PROFILE" --check-config
+      - name: Install pinned runtime dependencies
+        run: python -m pip install -r requirements.txt
       - name: Sign in to Azure with OIDC
         uses: azure/login@v2
         with:

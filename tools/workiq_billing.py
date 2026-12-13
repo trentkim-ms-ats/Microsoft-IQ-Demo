@@ -1,5 +1,7 @@
 """Create and verify narrowly scoped Work IQ spending policies."""
 
+import hashlib
+import json
 import re
 from dataclasses import dataclass
 from urllib.parse import urlencode
@@ -15,10 +17,33 @@ ASSIGN_SCOPE = "CopilotCostManagement-Assignment.ReadWrite.All"
 SELECTED_GROUPS = "microsoft.graph.selectedGroupsSpendingPolicy"
 ASSIGNED_GROUPS = f"/{SELECTED_GROUPS}/assignedGroups"
 LIMITED_CREDITS = "#microsoft.graph.limitedCostManagementQuantity"
+MODE = "IQ_WORKIQ_BILLING_MODE"
+REVIEW = "IQ_WORKIQ_BILLING_REVIEW_SHA256"
+POLICY = "IQ_WORKIQ_BILLING_POLICY_ID"
+PENDING = ("IQ_WORKIQ_BILLING_CREATE_ID", "IQ_WORKIQ_BILLING_LINK_ID", "IQ_WORKIQ_BILLING_GROUP_CREATE_ID")
 
 
 class BillingError(ValueError):
     """The selected user's effective Work IQ billing could not be verified."""
+
+
+def reuses_effective_policy(values):
+    mode = values.get(MODE, "").strip() or "managed"
+    if mode not in ("managed", "existing-effective"):
+        raise BillingError(f"{MODE} must be managed or existing-effective.")
+    if mode == "existing-effective" and any(values.get(key, "").strip() for key in PENDING):
+        raise BillingError("Reconcile pending billing/group writes before reusing an existing effective policy; do not erase reservations.")
+    return mode == "existing-effective"
+
+
+def validate_reuse_settings(values):
+    _id(values.get(POLICY), "Approved effective policy ID")
+    if not re.fullmatch(r"[a-f0-9]{64}", values.get(REVIEW, "")):
+        raise BillingError("Review and explicitly approve the existing effective policy in wizard step 4 first.")
+
+
+def review_digest(review):
+    return hashlib.sha256(json.dumps(review, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
 
 
 def _id(value, label):
@@ -208,6 +233,46 @@ def _verify_effective_policy(graph, balance, expected_id=None, *, target=None):
     if target is not None:
         target.verify(policy)
     return policy_id
+
+
+def effective_policy_review(graph, tenant, user_id, *, approved_policy=None):
+    """Read the actual allowed decision and its policy without changing its audience or limits."""
+    user_id = _id(user_id, "Query user ID")
+    policy_id = _effective_policy_id(_balance(graph, user_id))
+    if approved_policy is not None and policy_id != _id(approved_policy, "Approved effective policy ID"):
+        raise BillingError("The effective Work IQ policy differs from the saved policy ID; re-review it first.")
+    path = f"{POLICIES}/{policy_id}"
+    policy = graph.request("GET", path)
+    _verify_policy(policy, policy_id)
+    if (not isinstance(policy.get("@odata.type"), str) or not policy["@odata.type"]
+            or not isinstance(policy.get("displayName"), str) or not policy["displayName"]
+            or not isinstance(policy.get("periodLimit"), dict) or not policy["periodLimit"].get("@odata.type")):
+        raise BillingError("The effective policy's scope, name or monthly limit was not returned for review.")
+    settings = graph.collection(path + "/serviceSettings")
+    services = [item.get("serviceId") for item in settings]
+    if (any(not isinstance(service, str) or not service for service in services)
+            or len(services) != len(set(services))
+            or any(item.get("state") not in ("enabled", "disabled") for item in settings)
+            or not any(item["serviceId"] == "workIQ" and item["state"] == "enabled" for item in settings)):
+        raise BillingError("The effective policy does not have verified enabled Work IQ service settings.")
+    groups = sorted(_assigned_group_ids(graph, path)) if policy["@odata.type"] == f"#{SELECTED_GROUPS}" else None
+    return {
+        "tenant": _id(tenant, "M365 tenant"), "queryUserId": user_id, "policyId": policy_id,
+        "policy": {key: policy.get(key) for key in (
+            "@odata.type", "displayName", "status", "billingMethods", "billingInstrument", "periodLimit", "perUserLimit",
+        )},
+        "serviceSettings": sorted(
+            [{key: value for key, value in item.items() if key not in ("@odata.context", "@odata.etag")} for item in settings],
+            key=lambda item: item["serviceId"],
+        ),
+        "assignedGroupIds": groups,
+    }
+
+
+def verify_review(review, values):
+    validate_reuse_settings(values)
+    if review["policyId"] != _id(values[POLICY], "Approved effective policy ID") or review_digest(review) != values[REVIEW]:
+        raise BillingError("The effective policy or reviewed billing details changed; re-review wizard step 4 before continuing.")
 
 
 def verify_user(graph, user_id, *, approved_policy=None, approved_group=None):

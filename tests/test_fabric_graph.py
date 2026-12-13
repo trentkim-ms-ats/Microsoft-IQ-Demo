@@ -41,6 +41,18 @@ class FabricGraphTests(unittest.TestCase):
         self.identity = Mock(account="azure@example.com")
         self.identity.token.return_value = token()
 
+    def test_gql_uses_separate_fabric_identity_and_reports_the_actual_user(self):
+        fabric = Mock(account="fabric@example.test")
+        fabric.token.return_value = token()
+        rows = [{"campaign_id": "C1", "campaign_name": "Demo", "order_id": "O1", "payment_status": "Paid"}]
+        with patch.object(auth, "fabric_identity", return_value=fabric), patch.object(
+            live_demo, "_json_request", return_value=table("Q1", rows)
+        ) as request:
+            result = graph.retrieve(self.identity, TARGET, "Q1")
+        self.identity.token.assert_not_called()
+        self.assertEqual(request.call_args.kwargs["token"], fabric.token.return_value)
+        self.assertEqual(result["identity"], "fabric@example.test")
+
     def test_target_requires_explicit_fabric_item_ids(self):
         values = {
             "FABRIC_WORKSPACE_ID": WORKSPACE, "FABRIC_LAKEHOUSE_ID": LAKEHOUSE,

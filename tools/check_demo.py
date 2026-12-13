@@ -13,14 +13,14 @@ from email.parser import BytesParser
 from urllib.parse import unquote, urlsplit
 from zipfile import ZipFile
 
-from tools import env_config, fabric_graph, live_demo, publish_m365, webiq
+from tools import env_config, fabric_graph, live_demo, m365_content, publish_m365, webiq
 from tools.run_track4_demo import FIXTURE_COUNTS
 from track1 import load_fabric, workshop
 
 ROOT = live_demo.ROOT
 TRACK2 = publish_m365.DATA_ROOT.parent
-# Pinned package in SOURCES.md: sorted UTF-8 paths, NUL separators and SHA-256 file digests.
-TRACK2_DIGEST = "f9d1e5e697e85ad4ad3ef7c9d88bef7169cc68251d02a375a343f3986bec93b9"
+# Adapted package in SOURCES.md: sorted UTF-8 paths, NUL separators and SHA-256 file digests.
+TRACK2_DIGEST = "0f35df1090ad29a6dd29bbd2bf91d638308a238389119653326c5f439c20fba7"
 
 
 def _check_word(path):
@@ -58,8 +58,10 @@ def _check_track2():
         raise ValueError(f"Track 2 files differ from the pinned workshop package ({len(files)}/53 files).")
 
     catalog = publish_m365._catalog()
-    messages = publish_m365._messages()
-    threads = publish_m365._threads()
+    messages = {
+        item["id"]: item for item in json.loads((TRACK2 / "generated/outlook/messages.json").read_bytes())
+    }
+    threads = json.loads((TRACK2 / "generated/teams/threads.json").read_bytes())
     generated = publish_m365.DATA_ROOT
     with (generated / "manifests/content_manifest.csv").open(newline="", encoding="utf-8-sig") as file:
         manifest = list(csv.DictReader(file))
@@ -126,7 +128,7 @@ def _check_docs(root):
         file for folder in ("docs", "track1", "track2", "track3", "track4")
         for file in (root / folder).rglob("*.md")
         if "outputs" not in file.relative_to(root).parts
-    )
+    ) + sorted((root / "wizard").glob("*.md"))
     for file in files:
         text = _markdown(file.read_text(encoding="utf-8"))
         for link in re.findall(r"\[[^\]\n]*\]\(([^)\s]+)\)", text):
@@ -171,6 +173,7 @@ def check():
     track2["englishWordDocuments"] = _check_word_translations(
         publish_m365.DATA_ROOT, ROOT / "track2/data/documents/en",
     )
+    track2["correctedContent"] = m365_content.validate()
     now = datetime.now(timezone.utc)
     profiles = {profile: list(webiq.load_specs(profile, now, 7)) for profile in webiq.PROFILES}
     scenarios = live_demo._read_json("track4/scenarios.json")

@@ -21,7 +21,7 @@ from track1 import create_ontology_fabric, deploy_fabric
 from track1.create_ontology_fabric import FOREIGN_KEYS, TABLES, TABLE_BY_ENTITY
 from track1.standardization import RULES, property_bindings
 from tools import env_config
-from tools.azure_demo_auth import require_separate_identity
+from tools.azure_demo_auth import require_fabric_identity
 
 GRAPH_API = "https://api.fabric.microsoft.com/v1"
 ONELAKE_GRAPH_HOST = "onelake.pbidedicated.windows.net"
@@ -743,7 +743,7 @@ def main() -> int:
                 deploy_fabric._validate_uuid(os.environ.get(key, "").strip(), key)
                 for key in ("FABRIC_WORKSPACE_ID", "FABRIC_ONTOLOGY_ID", "FABRIC_LAKEHOUSE_ID")
             )
-            require_separate_identity()
+            require_fabric_identity()
             expected_graph_model_id = os.environ.get("FABRIC_GRAPH_MODEL_ID", "").strip() or None
         elif not all(ids):
             parser.error("--workspace-id, --ontology-id, and --lakehouse-id must be supplied together.")

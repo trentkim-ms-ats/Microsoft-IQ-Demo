@@ -13,6 +13,19 @@ API_VERSION = "2026-11-01-preview"
 SEARCH_SCOPE = "https://search.azure.com/.default"
 
 
+def document_truncation_warning(activity):
+    kind = activity.get("type")
+    warning = activity.get("warning")
+    return (
+        isinstance(kind, str) and kind in {"workIQ", "web"}
+        and isinstance(warning, str)
+        and re.fullmatch(
+            r"[1-9][0-9]* retrieved documents? had title or content truncated to fit per-document size limits\.",
+            warning,
+        ) is not None
+    )
+
+
 @dataclass(frozen=True)
 class OntologyTarget:
     endpoint: str
@@ -23,8 +36,10 @@ class OntologyTarget:
 
     @classmethod
     def from_environment(cls):
+        unified = os.environ.get("FOUNDRY_IQ_UNIFIED_KNOWLEDGE_BASE", "").strip()
+        base_key = "FOUNDRY_IQ_UNIFIED_KNOWLEDGE_BASE" if unified else "FOUNDRY_IQ_KNOWLEDGE_BASE"
         names = (
-            "FOUNDRY_IQ_SEARCH_ENDPOINT", "FOUNDRY_IQ_KNOWLEDGE_BASE",
+            "FOUNDRY_IQ_SEARCH_ENDPOINT", base_key,
             "FOUNDRY_IQ_ONTOLOGY_SOURCE", "FABRIC_WORKSPACE_ID", "FABRIC_ONTOLOGY_ID",
         )
         values = {name: os.environ.get(name, "").strip() for name in names}
@@ -34,7 +49,7 @@ class OntologyTarget:
         endpoint = values["FOUNDRY_IQ_SEARCH_ENDPOINT"].rstrip("/")
         if not re.fullmatch(r"https://[a-z0-9][a-z0-9-]*\.search\.windows\.net", endpoint):
             raise auth.AzureContextError("FOUNDRY_IQ_SEARCH_ENDPOINT must be an Azure AI Search HTTPS endpoint.")
-        for name in ("FOUNDRY_IQ_KNOWLEDGE_BASE", "FOUNDRY_IQ_ONTOLOGY_SOURCE"):
+        for name in (base_key, "FOUNDRY_IQ_ONTOLOGY_SOURCE"):
             if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,127}", values[name]):
                 raise auth.AzureContextError(f"{name} must be a valid lowercase Search resource name.")
         try:
@@ -42,7 +57,7 @@ class OntologyTarget:
             ontology = str(UUID(values["FABRIC_ONTOLOGY_ID"]))
         except ValueError as error:
             raise auth.AzureContextError("Fabric workspace and ontology IDs must be UUIDs.") from error
-        return cls(endpoint, values["FOUNDRY_IQ_KNOWLEDGE_BASE"],
+        return cls(endpoint, values[base_key],
                    values["FOUNDRY_IQ_ONTOLOGY_SOURCE"], workspace, ontology)
 
     def url(self, collection, name, suffix=""):
@@ -59,18 +74,19 @@ def _token(identity):
     return token
 
 
-def verify_target(identity, target):
+def verify_target(identity, target, *, verify_base=True):
     """Verify the explicitly selected KB has only the expected Fabric source."""
+    identity = auth.ontology_identity(identity)
     token = _token(identity)
     kb = live_demo._json_request(
         target.url("knowledgebases", target.knowledge_base), token=token,
         no_redirect=True, expected_status=200,
-    )
+    ) if verify_base else None
     source = live_demo._json_request(
         target.url("knowledgesources", target.source), token=token,
         no_redirect=True, expected_status=200,
     )
-    if (
+    if verify_base and (
         not isinstance(kb, dict) or kb.get("name") != target.knowledge_base
         or not isinstance(kb.get("knowledgeSources"), list)
         or len(kb["knowledgeSources"]) != 1
@@ -102,6 +118,7 @@ def _has_data_rows(value):
 
 def retrieve(identity, target, question):
     """Collect and validate source-bound Ontology activity and references."""
+    identity = auth.ontology_identity(identity)
     token = _token(identity)
     response = live_demo._json_request(
         target.url("knowledgebases", target.knowledge_base, "/retrieve"),
@@ -123,6 +140,11 @@ def retrieve(identity, target, question):
             }],
         },
     )
+    return parse_response(response, target, question, identity)
+
+
+def parse_response(response, target, question, identity):
+    """Validate Fabric grounding, including projections from a mixed response."""
     if not isinstance(response, dict) or not isinstance(response.get("activity"), list) or not isinstance(response.get("references"), list):
         raise live_demo.LiveServiceError("Foundry IQ returned an invalid Ontology retrieval response.")
     activities = [

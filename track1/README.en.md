@@ -4,7 +4,7 @@
 
 Track 1 retrieves metrics from the Lakehouse SQL analytics endpoint using the original workshop's 14 CSV files and five fixed queries. Local download and analysis commands validate source integrity and query definitions; they do not substitute for querying Fabric.
 
-The [all-track README](../README.en.md) is the setup entry point. Its `setup fabric` stage pins the approved Azure identity and fills generated item IDs in `.env`; `python3 -m tools.verify_fabric` runs the read-only row, metric, and GraphModel checks separately.
+The [all-track README](../README.en.md) is the setup entry point. Its `setup fabric` stage pins the approved Fabric identity (the Azure user by default) and fills generated item IDs in `.env`; `python3 -m tools.verify_fabric` runs the read-only row, metric, and GraphModel checks separately.
 
 ## Complete Track1 automatically
 
@@ -15,6 +15,8 @@ python3 -m tools.run_demo login azure
 python3 -m tools.run_demo setup fabric
 python3 -m tools.run_demo setup fabric --apply
 ```
+
+For a different Fabric account, complete [Fabric-only sign-in](../docs/SETUP.en.md#separate-fabric-login) first, then refresh it with `login fabric` instead of `login azure` above. Confirm the Fabric tenant when applying. Azure subscription and M365 identities remain unchanged.
 
 The command publishes the repository Notebook and versioned runtime modules, runs the Notebook through Fabric's on-demand job API, and waits for Q1-Q5 plus generation-2 Ontology validation to finish. It then configures the Ontology-linked GraphModel through Fabric REST APIs, materializes it, and verifies graph type and two graph queries. The optional Lakehouse ID guard fails before deployment writes if the name resolves differently. The Notebook preserves original CSV-backed tables, creates separate typed `_ontology_v4` backing tables, and updates the complete `IQ_Workshop_Track1_Ontology` definition. Ontology tables bind directly to Lakehouse Delta tables through OneLake, rather than through the SQL analytics endpoint. Decimal standard columns use `decimal(38,6)` to match the Ontology decimal property precision and scale. Fabric Graph does not support Decimal properties, so the graph projection exposes each decimal value as exact source text from its `_raw` string column; numeric decimal properties remain unchanged in the Ontology. Updating replaces that Ontology definition; back up any hand-authored additions first. Existing raw and prior `_ontology` tables are not overwritten or deleted. Omit `--apply` to inspect the deployment plan without changes.
 
@@ -60,7 +62,7 @@ Run one fixed query against the SQL endpoint:
 python3 -m tools.live_demo --track fabric --scenario Q1
 ```
 
-The runner reads the approved Q1-Q5 statements from [queries.sql](queries.sql) and reports its SQL identity with returned rows. Separate mode uses the selected Azure CLI identity; legacy mode uses `ActiveDirectoryDefault`. The legacy integrated run compares SQL and Graph token identities before combining internal evidence.
+The runner reads the approved Q1-Q5 statements from [queries.sql](queries.sql) and reports its SQL identity with returned rows. A dedicated Fabric profile supplies its own user/cache when configured; otherwise existing Azure CLI or legacy `ActiveDirectoryDefault` behavior remains. The legacy integrated run compares SQL and Graph token identities before combining internal evidence.
 
 ## Metric definitions and caveats
 

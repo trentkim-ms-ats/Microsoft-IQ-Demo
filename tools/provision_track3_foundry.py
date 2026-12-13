@@ -2,10 +2,11 @@
 
 import argparse
 import json
+import os
 import re
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from uuid import UUID
 
@@ -22,6 +23,7 @@ CONFIG_PATH = Path("track3/foundry.provisioned.local.json")
 DEFAULT_MODEL = "gpt-5.6-sol"
 DEFAULT_VERSION = "2026-07-09"
 DEFAULT_CAPACITY = 400
+TRACK3_RAI_POLICY = "Microsoft.Default"
 
 
 @dataclass(frozen=True)
@@ -34,6 +36,7 @@ class Target:
     version: str
     capacity: int
     track: str = TAG_VALUE
+    config_dir: str | None = None
 
     @property
     def group_id(self):
@@ -47,6 +50,10 @@ class Target:
     def deployment_id(self):
         return f"{self.account_id}/deployments/{self.model}"
 
+    @property
+    def rai_policy(self):
+        return TRACK3_RAI_POLICY if self.track == TAG_VALUE else None
+
     def configuration(self):
         return {
             "subscription": self.subscription, "resourceGroup": self.group,
@@ -55,6 +62,8 @@ class Target:
         }
 
     def az(self, *args, **kwargs):
+        if self.config_dir is not None:
+            kwargs["env"] = dict(os.environ, AZURE_CONFIG_DIR=self.config_dir)
         return auth.cli_json(*args, "--subscription", self.subscription, **kwargs)
 
     def arm(self, method, path, api=API, body=None):
@@ -128,6 +137,12 @@ def verify_deployment(target):
         deployed["sku"]["name"], deployed["sku"]["capacity"]
     ) != (SKU, target.capacity):
         raise ValueError("The existing deployment does not match the requested model, version, SKU, or capacity.")
+    if target.rai_policy and deployed["properties"].get("raiPolicyName") != target.rai_policy:
+        raise ValueError(
+            f"Track 3 requires raiPolicyName={target.rai_policy}; Azure returned "
+            f"{deployed['properties'].get('raiPolicyName')!r}. "
+            "Review the existing deployment policy explicitly; no policy was changed."
+        )
 
 
 def ensure_inference_role(target, principal):
@@ -157,6 +172,7 @@ def provision(target, identity):
     if "@" not in identity.account:
         raise ValueError("Provision with the approved Azure user login; run with OIDC separately.")
     token = identity.token(scope=f"{ARM}/.default", subscription=target.subscription)
+    target = replace(target, config_dir=identity.config_dir)
     principal = str(UUID(auth.token_claims(token)["oid"]))
     subscription = target.arm("get", f"/subscriptions/{target.subscription}", api="2022-12-01")
     if subscription["state"] != "Enabled":
@@ -205,7 +221,10 @@ def provision(target, identity):
     if not deployment:
         target.arm("put", target.deployment_id, body={
             "sku": {"name": SKU, "capacity": target.capacity},
-            "properties": {"model": model, "versionUpgradeOption": "NoAutoUpgrade"},
+            "properties": {
+                "model": model, "versionUpgradeOption": "NoAutoUpgrade",
+                **({"raiPolicyName": target.rai_policy} if target.rai_policy else {}),
+            },
         })
     verify_deployment(target)
     ensure_inference_role(target, principal)
@@ -240,6 +259,7 @@ def main():
     result = {
         "target": target.configuration(), "location": target.location, "modelVersion": target.version,
         "sku": SKU, "capacity": target.capacity, "inferenceRoleScope": target.account_id,
+        "raiPolicyName": target.rai_policy,
     }
     try:
         if not args.apply:

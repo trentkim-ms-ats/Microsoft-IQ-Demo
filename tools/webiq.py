@@ -2,6 +2,8 @@
 
 import json
 import re
+import sys
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -16,6 +18,48 @@ INSTRUCTIONS = (
     "Attach URL citations to the evidence. Never infer internal causes or treat a lack of search hits "
     "as proof that an event did not occur."
 )
+
+
+def _response_diagnostics(response):
+    if not isinstance(response, dict):
+        return {"status": "invalid_response"}
+
+    def identifier(value):
+        return value if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,200}", value) else None
+
+    incomplete = response.get("incomplete_details")
+    error = response.get("error")
+    usage = response.get("usage")
+    usage = usage if isinstance(usage, dict) else {}
+    details = usage.get("output_tokens_details")
+    diagnostics = {
+        "responseId": identifier(response.get("id")),
+        "status": identifier(response.get("status")),
+        "incompleteReason": identifier(incomplete.get("reason")) if isinstance(incomplete, dict) else None,
+        "errorCode": identifier(error.get("code")) if isinstance(error, dict) else None,
+        "usage": {key: usage[key] for key in ("input_tokens", "output_tokens", "total_tokens")
+                  if type(usage.get(key)) is int and usage[key] >= 0},
+    }
+    if isinstance(details, dict) and type(details.get("reasoning_tokens")) is int and details["reasoning_tokens"] >= 0:
+        diagnostics["usage"]["reasoning_tokens"] = details["reasoning_tokens"]
+    if type(response.get("max_output_tokens")) is int and response["max_output_tokens"] >= 0:
+        diagnostics["maxOutputTokens"] = response["max_output_tokens"]
+    return diagnostics
+
+
+class WebIQResponseError(ValueError):
+    def __init__(self, response, attempts):
+        self.diagnostics = _response_diagnostics(response)
+        self.attempts = attempts
+        message = "Foundry did not complete the WebIQ response: " + json.dumps(self.diagnostics, sort_keys=True)
+        if self.diagnostics.get("incompleteReason") == "max_output_tokens":
+            message += " The output budget includes reasoning tokens; partial text is not accepted as evidence."
+        elif self.diagnostics.get("incompleteReason") == "content_filter":
+            message += (
+                " Foundry content filtering blocked the response. No retry or filter bypass was attempted. "
+                "Ask the Foundry administrator to review this response ID and the deployment's content policy."
+            )
+        super().__init__(message)
 
 
 def load_specs(profile, now, days):
@@ -88,23 +132,40 @@ def search(scenario, spec, model, respond):
             "unless its exact host is listed. If recent notices cannot be verified from these hosts, "
             "say so and cite relevant official reference pages from the same allowlist instead."
         )
-    response = respond(
-        {
-            "model": model,
-            "tools": [tool],
-            "tool_choice": {"type": "web_search"},
-            "include": ["web_search_call.action.sources"],
-            "store": False,
-            "instructions": instructions,
-            "input": spec["query"],
-        }
-    )
+    body = {
+        "model": model,
+        "tools": [tool],
+        "tool_choice": {"type": "web_search"},
+        "include": ["web_search_call.action.sources"],
+        "store": False,
+        "instructions": instructions,
+        "input": spec["query"],
+    }
+    attempts = []
+    for attempt in range(2):
+        response = respond(body)
+        diagnostics = _response_diagnostics(response)
+        transient = (
+            diagnostics.get("status") == "failed" and diagnostics.get("incompleteReason") is None
+            and diagnostics.get("errorCode") in {"server_error", "rate_limit_exceeded"}
+        )
+        if not transient or attempt:
+            break
+        attempts.append(diagnostics)
+        print(
+            f"Web IQ {scenario}: {diagnostics['errorCode']}; retrying once with the same target, "
+            "request and output budget. Additional model/web-search usage may be billed.",
+            file=sys.stderr, flush=True,
+        )
+        time.sleep(2)
     if (
         not isinstance(response, dict) or response.get("status") != "completed"
+        or response.get("error") is not None
+        or not isinstance(response.get("id"), str) or not response["id"].strip()
         or not isinstance(response.get("output"), list)
         or any(not isinstance(item, dict) for item in response["output"])
     ):
-        raise ValueError("Foundry did not complete the WebIQ response.")
+        raise WebIQResponseError(response, attempts)
     output = response["output"]
     calls = [item for item in output if item.get("type") == "web_search_call" and item.get("status") == "completed"]
     if not calls:
@@ -117,6 +178,8 @@ def search(scenario, spec, model, respond):
     for item in output:
         if item.get("type") != "message" or item.get("role") != "assistant":
             continue
+        if item.get("status") != "completed":
+            raise ValueError("Foundry returned an incomplete WebIQ assistant message.")
         blocks = item.get("content")
         if not isinstance(blocks, list):
             raise ValueError("Foundry returned invalid WebIQ message content.")
@@ -163,6 +226,7 @@ def search(scenario, spec, model, respond):
         "query": spec["query"],
         "observedAt": observed,
         "responseId": response.get("id"),
+        "responseDiagnostics": diagnostics,
         "completedSearchCalls": len(calls),
         "requiredCitations": spec["minimumCitations"],
         "validCitations": len(cited),
@@ -171,6 +235,8 @@ def search(scenario, spec, model, respond):
         "limitations": spec["boundary"],
         "humanApprovalRequired": True,
     }
+    if attempts:
+        result["responseAttempts"] = attempts + [diagnostics]
     if passed:
         result["answer"] = "\n".join(answers)
     else:

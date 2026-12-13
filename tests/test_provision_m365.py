@@ -1,7 +1,9 @@
 from contextlib import redirect_stderr, redirect_stdout
 from http.client import RemoteDisconnected
 from io import StringIO
+import base64
 import json
+import os
 import sys
 import tempfile
 import types
@@ -9,7 +11,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from tools import m365_auth, provision_m365, publish_m365, verify_m365
+from tools import browser_auth, m365_auth, provision_m365, publish_m365, verify_m365
 
 
 class ProvisionM365Tests(unittest.TestCase):
@@ -17,21 +19,53 @@ class ProvisionM365Tests(unittest.TestCase):
         self.config = {
             "tenantId": "demo-tenant",
             "publisherUpn": "publisher@example.com",
-            "restrictedUpn": "restricted@example.com",
+            "queryUpn": "adile@example.com",
             "teamDisplayName": "IQ Workshop Demo",
         }
 
-    def test_plan_limits_restricted_user_to_participant_scope(self):
-        plan = provision_m365.build_plan(self.config)
-        self.assertEqual(
-            plan["sharePoint"]["restrictedUserReadAccess"],
-            ["IQ-Workshop/Participants"],
-        )
-        self.assertEqual(
-            set(plan["teams"]["restrictedUserChannels"]),
-            provision_m365.RESTRICTED_CHANNELS,
-        )
-        self.assertFalse(plan["userAccountsAndLicensesCreated"])
+    def test_provisioning_preserves_the_single_demo_user_without_separate_account_setup(self):
+        state = {"team": {}, "channels": {}, "folders": {}, "shares": {}}
+        profile = {"id": "publisher-id", "userPrincipalName": self.config["publisherUpn"]}
+        with (
+            patch.object(provision_m365, "_graph_token_claims", return_value=(
+                {"tid": self.config["tenantId"]}, provision_m365.REQUIRED_SCOPES,
+            )),
+            patch.object(provision_m365, "_save_json"),
+            patch.object(provision_m365, "_request", return_value=(profile, {}, 200)),
+            patch.object(provision_m365, "_ensure_team", return_value="team"),
+            patch.object(provision_m365, "_verify_team_owner"),
+            patch.object(provision_m365, "_ensure_channel", side_effect=lambda team, name, *args: name),
+            patch.object(provision_m365, "_sharepoint_drive", return_value="sp"),
+            patch.object(provision_m365, "_drive", return_value="od"),
+            patch.object(provision_m365, "_ensure_folder", return_value="folder") as folder,
+        ):
+            result = provision_m365.provision(self.config, "token", state)
+        self.assertEqual(result["queryUpn"], self.config["queryUpn"])
+        self.assertEqual(folder.call_count, 6)
+        publish_m365._validate_config(result, publish_m365._catalog())
+
+    def test_all_shared_channels_can_include_the_demo_user_and_other_existing_members(self):
+        members = [{"userId": "publisher", "roles": ["owner"]}, {"userId": "other", "roles": []}]
+        with (
+            patch.object(provision_m365, "_collection", side_effect=[
+                members, members + [{"userId": "query", "roles": []}],
+            ]),
+            patch.object(provision_m365, "_request") as request,
+        ):
+            provision_m365._ensure_query_channel_member("team", "leadership-briefing", "query", "token")
+        self.assertIn("query", request.call_args.kwargs["body"]["user@odata.bind"])
+
+    def test_existing_sharepoint_site_user_shares_are_reused_without_duplicate_invitations(self):
+        user = {"id": "query", "userPrincipalName": "AdilE@example.com"}
+        permission = {"roles": ["write"], "inheritedFrom": {"id": "parent"}, "grantedToV2": {
+            "siteUser": {"loginName": "i:0#.f|membership|adile@example.com"},
+        }}
+        with (
+            patch.object(provision_m365, "_collection", return_value=[permission]),
+            patch.object(provision_m365, "_request") as request,
+        ):
+            provision_m365._ensure_read_share("drive", "folder", user, "token")
+        request.assert_not_called()
 
     def test_publisher_sso_does_not_retry_with_an_interactive_consent_prompt(self):
         app = Mock()
@@ -55,11 +89,105 @@ class ProvisionM365Tests(unittest.TestCase):
         app.acquire_token_interactive.assert_called_once()
         self.assertEqual(app.acquire_token_interactive.call_args.kwargs["prompt"], "none")
 
+    def test_noninteractive_m365_calls_reuse_cache_but_never_recover_misses_or_consent_errors(self):
+        config = self.config | {"tenantId": "00000000-0000-0000-0000-000000000001"}
+        client = "00000000-0000-0000-0000-000000000002"
+        claims = {"aud": "https://graph.microsoft.com", "tid": config["tenantId"], "azp": client, "scp": "User.Read"}
+        payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
+        token = f"header.{payload}.signature"
+        application = Mock()
+        application.get_accounts.return_value = [{"username": config["publisherUpn"]}]
+        msal = types.ModuleType("msal")
+        msal.PublicClientApplication = Mock()
+        exceptions = types.ModuleType("msal.exceptions")
+        exceptions.MsalError = type("MsalError", (Exception,), {})
+        oauth = types.ModuleType("msal.oauth2cli.oauth2")
+        oauth.BrowserInteractionTimeoutError = type("BrowserInteractionTimeoutError", (Exception,), {})
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.dict(sys.modules, {"msal": msal, "msal.exceptions": exceptions, "msal.oauth2cli.oauth2": oauth}), \
+                patch.dict(os.environ, {
+                    "IQ_MSAL_CACHE_DIR": directory, browser_auth.WIZARD_USER_SIGNIN: "1",
+                }, clear=True), \
+                patch.object(m365_auth.auth_session, "public_client", return_value=application), \
+                patch.object(browser_auth, "recover_signin") as recover, redirect_stderr(StringIO()) as errors:
+            state = Path(directory) / "app.json"
+            state.write_text(json.dumps(config | {"clientId": client}))
+            for result in ({"access_token": token}, None, {"error": "consent_required", "error_codes": [65001]}):
+                with self.subTest(result=bool(result and result.get("access_token"))):
+                    application.acquire_token_silent_with_error.return_value = result
+                    if result and result.get("access_token"):
+                        self.assertEqual(m365_auth.publisher_token(
+                            config, {"User.Read"}, existing_consent=True, app_state=state,
+                        ), token)
+                    else:
+                        with self.assertRaises(provision_m365.LiveServiceError):
+                            m365_auth.publisher_token(config, {"User.Read"}, existing_consent=True, app_state=state)
+            self.assertNotIn(token, errors.getvalue())
+        application.acquire_token_interactive.assert_not_called()
+        recover.assert_not_called()
+
+    def test_publisher_recovers_session_once_and_checks_the_returned_tenant_client_and_scopes(self):
+        config = self.config | {"tenantId": "00000000-0000-0000-0000-000000000001"}
+        client = "00000000-0000-0000-0000-000000000002"
+        application = Mock()
+        msal = types.ModuleType("msal")
+        msal.PublicClientApplication = Mock(return_value=application)
+        exceptions = types.ModuleType("msal.exceptions")
+        exceptions.MsalError = type("MsalError", (Exception,), {})
+        oauth = types.ModuleType("msal.oauth2cli.oauth2")
+        oauth.BrowserInteractionTimeoutError = type("BrowserInteractionTimeoutError", (Exception,), {})
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.dict(sys.modules, {"msal": msal, "msal.exceptions": exceptions, "msal.oauth2cli.oauth2": oauth}),
+            patch.dict(os.environ, {browser_auth.WIZARD_USER_SIGNIN: "1"}, clear=True),
+            patch.object(browser_auth.sys.stdin, "isatty", return_value=True),
+            redirect_stderr(StringIO()) as errors,
+        ):
+            state = Path(directory) / "app.json"
+            state.write_text(json.dumps(config | {"clientId": client}))
+            for overrides in ({}, {"tid": client}, {"azp": config["tenantId"]}, {"scp": "Mail.Read"}):
+                with self.subTest(overrides=overrides):
+                    claims = {
+                        "aud": "https://graph.microsoft.com", "tid": config["tenantId"],
+                        "azp": client, "scp": "User.Read",
+                    } | overrides
+                    payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
+                    token = f"header.{payload}.signature"
+                    application.reset_mock()
+                    application.acquire_token_interactive.side_effect = [
+                        {"error": "login_required"}, {"access_token": token},
+                    ]
+                    with patch.object(m365_auth, "_json_request", return_value={
+                        "id": "publisher", "userPrincipalName": "different@example.test",
+                    }) as request:
+                        if overrides:
+                            with self.assertRaises(provision_m365.LiveServiceError):
+                                m365_auth.publisher_token(
+                                    config, {"User.Read"}, interactive=True, existing_consent=True, app_state=state,
+                                )
+                            request.assert_not_called()
+                        else:
+                            actual = m365_auth.publisher_token(
+                                config, {"User.Read"}, interactive=True, existing_consent=True, app_state=state,
+                            )
+                            self.assertEqual(actual, token)
+                            with self.assertRaisesRegex(provision_m365.LiveServiceError, "configured publisherUpn"):
+                                m365_auth.publisher_profile(config, actual, {"User.Read"})
+                    calls = application.acquire_token_interactive.call_args_list
+                    self.assertEqual([call.kwargs["prompt"] for call in calls], ["none", None])
+                    for call in calls:
+                        self.assertEqual(call.args[0], ["https://graph.microsoft.com/User.Read"])
+                        self.assertEqual(call.kwargs["login_hint"], config["publisherUpn"])
+                    self.assertNotIn(token, errors.getvalue())
+
     def test_verifier_retries_index_lag_without_repeating_publication(self):
-        indexing = {"Q1": {name: {"status": "no-evidence"} for name in ("SharePoint", "OneDrive", "Outlook")}}
-        indexed = {"Q1": indexing["Q1"] | {"SharePoint": {"status": "matched"}}}
+        indexing = {"Q1": {name: {"status": "no-evidence"} for name in ("SharePoint", "OneDrive", "Outlook", "Teams")}}
+        indexed = {"Q1": indexing["Q1"] | {"SharePoint": {"status": "matched"}, "Teams": {"status": "matched"}}}
         with (
             patch.object(verify_m365, "publisher_profile"),
+            patch.object(verify_m365, "query_account", return_value=self.config["queryUpn"]),
+            patch.object(verify_m365, "query_token", return_value="query"),
+            patch.object(verify_m365, "user_profile"),
             patch.object(verify_m365, "_read_documents", return_value=({}, {"SharePoint": {"doc"}, "OneDrive": set()})) as read,
             patch.object(verify_m365, "_read_outlook", return_value=set()),
             patch.object(verify_m365, "_read_teams", return_value=({}, {})),
@@ -67,53 +195,14 @@ class ProvisionM365Tests(unittest.TestCase):
             patch.object(verify_m365.time, "sleep"),
             patch.object(publish_m365, "_publish_with_lock") as publish,
         ):
-            report = verify_m365.verify(self.config, [], {"items": {}}, "approved-token", wait_for_index=True)
+            report = verify_m365.verify(self.config, [], {
+                "items": {}, "contentVersion": publish_m365.m365_content.VERSION,
+            }, "approved-token", wait_for_index=True)
         self.assertTrue(report["graphSearchSmokePassed"])
         self.assertEqual(report["scenarios"], indexed)
         self.assertEqual(search.call_count, 2)
         read.assert_called_once()
         publish.assert_not_called()
-
-    def test_publisher_only_plan_does_not_grant_restricted_access(self):
-        config = {key: value for key, value in self.config.items() if key != "restrictedUpn"}
-        provision_m365._validate_config(config, publisher_only=True)
-        plan = provision_m365.build_plan(config, publisher_only=True)
-        self.assertIsNone(plan["restrictedUser"])
-        self.assertEqual(plan["sharePoint"]["restrictedUserReadAccess"], [])
-        self.assertEqual(plan["oneDrive"]["restrictedUserReadAccess"], [])
-        self.assertEqual(plan["teams"]["restrictedUserChannels"], [])
-        self.assertEqual(plan["restrictedAccessVerification"], "not performed")
-        with self.assertRaises(provision_m365.LiveServiceError):
-            provision_m365._validate_config(config)
-
-    def test_publisher_only_provision_skips_restricted_user_and_grants(self):
-        config = {key: value for key, value in self.config.items() if key != "restrictedUpn"}
-        state = {"team": {}, "channels": {}, "folders": {}, "shares": {}}
-        claims = {"tid": config["tenantId"]}
-        scopes = provision_m365.REQUIRED_SCOPES - {"User.ReadBasic.All"}
-        profile = {"id": "publisher-id", "userPrincipalName": config["publisherUpn"]}
-        with patch.object(provision_m365, "_graph_token_claims", return_value=(claims, scopes)), \
-                patch.object(provision_m365, "_save_json"), \
-                patch.object(provision_m365, "_request", return_value=(profile, {}, 200)), \
-                patch.object(provision_m365, "_get_user") as get_user, \
-                patch.object(provision_m365, "_ensure_team", return_value="team-id"), \
-                patch.object(provision_m365, "_verify_team_members") as verify_team, \
-                patch.object(provision_m365, "_ensure_channel", side_effect=lambda team, name, *args: name), \
-                patch.object(provision_m365, "_verify_channel_members") as verify_channel, \
-                patch.object(provision_m365, "_sharepoint_drive", return_value="sp-drive"), \
-                patch.object(provision_m365, "_drive", return_value="od-drive"), \
-                patch.object(provision_m365, "_ensure_folder", return_value="folder-id") as folder, \
-                patch.object(provision_m365, "_ensure_read_share") as share, \
-                patch.object(provision_m365, "_assert_no_user_permission") as check:
-            result = provision_m365.provision(config, "token", state, publisher_only=True)
-        get_user.assert_not_called()
-        share.assert_not_called()
-        check.assert_not_called()
-        verify_team.assert_called_once_with("team-id", "publisher-id", None, "token")
-        self.assertEqual(verify_channel.call_count, len(provision_m365.CHANNELS))
-        self.assertEqual(folder.call_count, 6)
-        self.assertNotIn("restrictedUpn", result)
-        publish_m365._validate_config(result, publish_m365._catalog())
 
     def test_graph_empty_folder_facet_is_accepted(self):
         state = {"folders": {}}
@@ -229,78 +318,16 @@ class ProvisionM365Tests(unittest.TestCase):
             {name: f"channel-{name}" for name in provision_m365.CHANNELS},
         )
         self.assertEqual(
-            config["sharepoint"]["aclFolders"],
-            provision_m365.ACL_FOLDERS,
+            config["sharepoint"]["folders"],
+            provision_m365.CONTENT_FOLDERS,
         )
         self.assertEqual(
-            config["onedrive"]["aclFolders"],
-            provision_m365.ACL_FOLDERS,
+            config["onedrive"]["folders"],
+            provision_m365.CONTENT_FOLDERS,
         )
         self.assertEqual(set(config["teams"]["channels"]), set(provision_m365.CHANNELS))
         self.assertEqual(json.loads(json.dumps(config)), config)
         publish_m365._validate_config(config, publish_m365._catalog())
-
-    def test_restricted_user_is_added_only_to_approved_shared_channels(self):
-        publisher = {"id": "publisher-id"}
-        existing = [{"userId": "publisher-id", "roles": ["owner"]}]
-        added = []
-        member_reads = []
-
-        def capture(url, **kwargs):
-            added.append((url, kwargs["body"]))
-            return {}, {}, 201
-
-        def list_members(url, token):
-            member_reads.append(url)
-            if added:
-                return existing + [{"userId": "restricted-id", "roles": []}]
-            return existing
-
-        with patch.object(provision_m365, "_collection", side_effect=list_members), patch.object(
-            provision_m365, "_request", side_effect=capture
-        ), patch.object(provision_m365, "_save_json"):
-            provision_m365._verify_channel_members(
-                "team-id", "channel-1", "campaign-ops",
-                "publisher-id", "restricted-id", "token"
-            )
-        self.assertEqual(len(added), 1)
-        self.assertEqual(len(member_reads), 2)
-        self.assertTrue(all("/channels/channel-1/members" in url for url in member_reads))
-        self.assertIn("/channels/channel-1/members", added[0][0])
-        self.assertEqual(added[0][1]["roles"], [])
-        self.assertIn("restricted-id", added[0][1]["user@odata.bind"])
-
-        added.clear()
-        member_reads.clear()
-        with patch.object(provision_m365, "_collection", return_value=existing), patch.object(
-            provision_m365, "_request", side_effect=capture
-        ):
-            provision_m365._verify_channel_members(
-                "team-id", "channel-2", "leadership-briefing",
-                "publisher-id", "restricted-id", "token"
-            )
-        self.assertEqual(added, [])
-
-    def test_restricted_user_cannot_have_inherited_leadership_folder_access(self):
-        user = {
-            "id": "restricted-id",
-            "userPrincipalName": "restricted@example.com",
-        }
-        inherited = {
-            "roles": ["read"],
-            "inheritedFrom": {"id": "parent-folder"},
-            "grantedToV2": {
-                "user": {
-                    "id": "restricted-id",
-                    "email": "restricted@example.com",
-                }
-            },
-        }
-        with patch.object(provision_m365, "_collection", return_value=[inherited]):
-            with self.assertRaisesRegex(provision_m365.LiveServiceError, "already has"):
-                provision_m365._assert_no_user_permission(
-                    "drive-id", "folder-id", user, "token", "SharePoint Leaders"
-                )
 
     def test_graph_async_locations_cannot_change_host(self):
         with self.assertRaisesRegex(provision_m365.LiveServiceError, "unexpected"):

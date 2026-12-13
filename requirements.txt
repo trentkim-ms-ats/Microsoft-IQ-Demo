@@ -1,4 +1,6 @@
-azure-identity>=1.19
-certifi
-msal>=1.31
-mssql-python>=1.18
+-c requirements.lock
+azure-identity==1.27.0
+certifi==2026.11.20
+msal==1.39.0
+msal-extensions==1.3.1
+mssql-python==1.18.0

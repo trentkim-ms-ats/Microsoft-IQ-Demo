@@ -142,6 +142,7 @@ def _read_definition(url, token):
 
 def verify_target(identity, target):
     """Verify that the GraphModel is the Track 1 projection for the chosen Ontology and Lakehouse."""
+    identity = auth.fabric_identity(identity)
     token = _token(identity)
     root = f"{FABRIC_API}/v1/workspaces/{target.workspace}"
     ontology = live_demo._json_request(
@@ -199,6 +200,7 @@ def verify_target(identity, target):
 
 def retrieve(identity, target, scenario):
     """Execute only the registered read-only query and retain its verified rows."""
+    identity = auth.fabric_identity(identity)
     if scenario not in QUERIES:
         raise ValueError(f"Unknown GraphModel scenario: {scenario}")
     token = _token(identity)

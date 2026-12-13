@@ -26,10 +26,10 @@ ROOT = Path(__file__).resolve().parents[1]
 STATE_PATH = ROOT / "track2/provision_state.local.json"
 LOCK_PATH = ROOT / "track2/provision_state.local.lock"
 PUBLISH_CONFIG_PATH = ROOT / "track2/publish-config.provisioned.local.json"
-ACL_FOLDERS = {
-    "Workshop-Participants": "IQ-Workshop/Participants",
-    "Workshop-Leaders": "IQ-Workshop/Leaders",
-    "Workshop-Data-Stewards": "IQ-Workshop/Data-Stewards",
+CONTENT_FOLDERS = {
+    "General": "IQ-Workshop/Participants",
+    "Leadership": "IQ-Workshop/Leaders",
+    "DataQuality": "IQ-Workshop/Data-Stewards",
 }
 CHANNELS = (
     "cs-tier2",
@@ -40,12 +40,8 @@ CHANNELS = (
     "data-quality",
     "leadership-briefing",
 )
-RESTRICTED_CHANNELS = frozenset(
-    {"cs-tier2", "logistics", "inventory", "payments", "campaign-ops"}
-)
 REQUIRED_SCOPES = {
     "User.Read",
-    "User.ReadBasic.All",
     "Team.Create",
     "Team.ReadBasic.All",
     "TeamMember.Read.All",
@@ -105,44 +101,32 @@ def _request(url, *, method="GET", token=None, body=None):
             raise LiveServiceError("Microsoft Graph returned invalid JSON.") from error
 
 
-def _validate_config(config, publisher_only=False):
+def _validate_config(config):
     if not isinstance(config, dict):
         raise LiveServiceError("Provision config must be a JSON object.")
-    keys = ["tenantId", "publisherUpn", "teamDisplayName"]
-    if not publisher_only:
-        keys.append("restrictedUpn")
-    for key in keys:
+    for key in ("tenantId", "publisherUpn", "teamDisplayName"):
         if not isinstance(config.get(key), str) or not config[key].strip():
             raise LiveServiceError(f"Provision config requires a non-empty {key}.")
-    if not publisher_only and config["publisherUpn"].casefold() == config["restrictedUpn"].casefold():
-        raise LiveServiceError("Publisher and restricted test accounts must be different.")
     return config
 
 
-def build_plan(config, publisher_only=False):
-    restricted_user = None if publisher_only else config["restrictedUpn"]
-    shared_folders = [] if publisher_only else ["IQ-Workshop/Participants"]
+def build_plan(config):
     return {
         "tenantId": config["tenantId"],
         "publisher": config["publisherUpn"],
-        "restrictedUser": restricted_user,
         "team": config["teamDisplayName"],
         "sharePoint": {
             "library": "Team's default Documents library",
-            "folders": list(ACL_FOLDERS.values()),
-            "restrictedUserReadAccess": shared_folders,
+            "folders": list(CONTENT_FOLDERS.values()),
         },
         "oneDrive": {
             "owner": config["publisherUpn"],
-            "folders": list(ACL_FOLDERS.values()),
-            "restrictedUserReadAccess": shared_folders,
+            "folders": list(CONTENT_FOLDERS.values()),
         },
         "teams": {
-            "privateTeamMembers": [config["publisherUpn"]],
+            "owner": config["publisherUpn"],
             "sharedChannels": list(CHANNELS),
-            "restrictedUserChannels": [] if publisher_only else sorted(RESTRICTED_CHANNELS),
         },
-        "restrictedAccessVerification": "not performed",
         "userAccountsAndLicensesCreated": False,
     }
 
@@ -237,25 +221,34 @@ def _collection(url, token):
     return items
 
 
-def _get_user(upn, token):
-    encoded = urllib.parse.quote(upn, safe="")
-    url = (
-        f"{GRAPH_API}/users/{encoded}"
-        "?$select=id,userPrincipalName,mail,accountEnabled"
-    )
-    user, _, _ = _request(url, token=token)
-    if not user.get("id") or not user.get("userPrincipalName"):
-        raise LiveServiceError(f"Could not resolve account {upn} in the demo tenant.")
-    if user.get("accountEnabled") is False:
-        raise LiveServiceError(f"Demo account {upn} is disabled.")
-    return user
-
-
 def _ensure_team(config, publisher, state, token):
     team_state = state["team"]
+    explicit = config.get("existingTeamId")
     if team_state.get("id"):
+        if explicit and explicit != team_state["id"]:
+            raise LiveServiceError("The explicit Team ID conflicts with saved state; no team was changed.")
         return team_state["id"]
+    if explicit:
+        if team_state.get("operationUrl"):
+            raise LiveServiceError("A Team creation is pending; reconcile it before adopting an existing Team.")
+        team, _, _ = _request(
+            f"{GRAPH_API}/teams/{urllib.parse.quote(explicit, safe='')}", token=token,
+        )
+        if (
+            team.get("id") != explicit or team.get("displayName") != config["teamDisplayName"]
+            or str(team.get("visibility", "")).casefold() != "private"
+        ):
+            raise LiveServiceError("The explicit Team must match the configured name and be private.")
+        _verify_team_owner(explicit, publisher["id"], token)
+        team_state["id"] = explicit
+        _save_json(STATE_PATH, state)
+        return explicit
     if not team_state.get("operationUrl"):
+        joined = _collection(f"{GRAPH_API}/me/joinedTeams?$select=id,displayName", token)
+        if any(str(team.get("displayName", "")).casefold() == config["teamDisplayName"].casefold() for team in joined):
+            raise LiveServiceError(
+                "A joined Team already has this name. Restore state or pass --existing-team-id after reviewing its ID."
+            )
         payload = {
             "displayName": config["teamDisplayName"],
             "description": config.get(
@@ -304,24 +297,10 @@ def _member_id(member):
     return member.get("userId") or member.get("id")
 
 
-def _verify_team_members(team_id, publisher_id, restricted_id, token):
+def _verify_team_owner(team_id, publisher_id, token):
     members = _collection(f"{GRAPH_API}/teams/{team_id}/members", token)
-    member_ids = {_member_id(member) for member in members if _member_id(member)}
-    if restricted_id and restricted_id in member_ids:
-        raise LiveServiceError(
-            "Restricted account is a member of the private Team. Remove it from the "
-            "Team before provisioning; channel-scoped access would not be isolated."
-        )
-    unexpected = member_ids - {publisher_id}
-    if unexpected:
-        raise LiveServiceError(
-            "The private Team has members other than the publisher. Remove them "
-            "before provisioning to preserve the demo access boundary."
-        )
-    if publisher_id not in member_ids:
-        raise LiveServiceError(
-            "Publisher is not a member of the private Team; refusing to continue."
-        )
+    if not any(_member_id(member) == publisher_id and "owner" in member.get("roles", []) for member in members):
+        raise LiveServiceError("Publisher must be an owner of the configured Team.")
 
 
 def _find_shared_channel(team_id, name, token):
@@ -402,32 +381,14 @@ def _ensure_channel(team_id, name, publisher, state, token):
     return channel_id
 
 
-def _verify_channel_members(team_id, channel_id, name, publisher_id, restricted_id, token):
+def _ensure_query_channel_member(team_id, channel_id, user_id, token):
     members = _collection(
         f"{GRAPH_API}/teams/{team_id}/channels/{urllib.parse.quote(channel_id, safe='')}"
         "/members",
         token,
     )
     by_id = {_member_id(member): member for member in members if _member_id(member)}
-    allowed = {publisher_id}
-    if restricted_id and name in RESTRICTED_CHANNELS:
-        allowed.add(restricted_id)
-    extra = set(by_id) - allowed
-    if extra:
-        raise LiveServiceError(
-            f"Channel {name} has unexpected members; remove them before provisioning."
-        )
-    publisher_member = by_id.get(publisher_id)
-    if not publisher_member or "owner" not in publisher_member.get("roles", []):
-        raise LiveServiceError(
-            f"Publisher must be an owner of shared channel {name}."
-        )
-    restricted_member = by_id.get(restricted_id)
-    if restricted_member and "owner" in restricted_member.get("roles", []):
-        raise LiveServiceError(
-            f"Restricted account must not be an owner of shared channel {name}."
-        )
-    if restricted_id and name in RESTRICTED_CHANNELS and restricted_id not in by_id:
+    if user_id not in by_id:
         _request(
             f"{GRAPH_API}/teams/{team_id}/channels/"
             f"{urllib.parse.quote(channel_id, safe='')}/members",
@@ -436,7 +397,7 @@ def _verify_channel_members(team_id, channel_id, name, publisher_id, restricted_
             body={
                 "@odata.type": "#microsoft.graph.aadUserConversationMember",
                 "roles": [],
-                "user@odata.bind": f"{GRAPH_API}/users('{restricted_id}')",
+                "user@odata.bind": f"{GRAPH_API}/users('{user_id}')",
             },
         )
         members = _collection(
@@ -449,11 +410,8 @@ def _verify_channel_members(team_id, channel_id, name, publisher_id, restricted_
             for member in members
             if _member_id(member)
         }
-        restricted_member = by_id.get(restricted_id)
-        if not restricted_member or "owner" in restricted_member.get("roles", []):
-            raise LiveServiceError(
-                f"Could not verify restricted user's member role in channel {name}."
-            )
+        if user_id not in by_id:
+            raise LiveServiceError("The demo user was not added to the configured shared channel.")
 
 
 def _drive(token, path):
@@ -559,6 +517,11 @@ def _ensure_folder(drive_id, path, state, token):
     return state["folders"][f"{drive_id}:{path}"]
 
 
+def _site_login_matches(identity, upn):
+    login = ((identity or {}).get("siteUser") or {}).get("loginName") or ""
+    return login.casefold() == f"i:0#.f|membership|{upn.casefold()}"
+
+
 def _has_user_permission(permission, user_id, upn):
     recipients = []
     for key in ("grantedToV2", "grantedToIdentitiesV2"):
@@ -573,6 +536,8 @@ def _has_user_permission(permission, user_id, upn):
             return True
         if (user.get("email") or "").casefold() == upn.casefold():
             return True
+        if _site_login_matches(recipient, upn):
+            return True
     return False
 
 
@@ -584,25 +549,14 @@ def _user_permissions(permissions, user_id, upn):
     ]
 
 
-def _ensure_read_share(drive_id, item_id, user, state, token, state_key):
+def _ensure_read_share(drive_id, item_id, user, token):
     url = (
         f"{GRAPH_API}/drives/{urllib.parse.quote(drive_id, safe='')}"
         f"/items/{urllib.parse.quote(item_id, safe='')}/permissions"
     )
     permissions = _collection(url, token)
     matching = _user_permissions(permissions, user["id"], user["userPrincipalName"])
-    if matching:
-        for permission in matching:
-            if permission.get("inheritedFrom"):
-                raise LiveServiceError(
-                    "Restricted user's Participants access is inherited from a parent. "
-                    "Remove the broader parent grant and rerun provisioning."
-                )
-            if set(permission.get("roles", [])) != {"read"}:
-                raise LiveServiceError(
-                    "Restricted user's Participants folder grant is not read-only."
-                )
-    else:
+    if not any(set(permission.get("roles", [])) & {"read", "write", "owner"} for permission in matching):
         _request(
             url.rsplit("/permissions", 1)[0] + "/invite",
             method="POST",
@@ -618,58 +572,36 @@ def _ensure_read_share(drive_id, item_id, user, state, token, state_key):
         matching = _user_permissions(
             permissions, user["id"], user["userPrincipalName"]
         )
-        if not matching or any(
-            permission.get("inheritedFrom")
-            or set(permission.get("roles", [])) != {"read"}
-            for permission in matching
-        ):
-            raise LiveServiceError(
-                "Could not verify a direct read-only Participants folder grant."
-            )
-    state["shares"][state_key] = True
-    _save_json(STATE_PATH, state)
+        if not any(set(permission.get("roles", [])) & {"read", "write", "owner"} for permission in matching):
+            raise LiveServiceError("The demo user's folder sharing could not be confirmed.")
 
 
-def _assert_no_user_permission(drive_id, item_id, user, token, folder_label):
-    url = (
-        f"{GRAPH_API}/drives/{urllib.parse.quote(drive_id, safe='')}"
-        f"/items/{urllib.parse.quote(item_id, safe='')}/permissions"
-    )
-    permissions = _collection(url, token)
-    if _user_permissions(permissions, user["id"], user["userPrincipalName"]):
-        raise LiveServiceError(
-            f"Restricted user already has a direct or inherited grant on "
-            f"{folder_label}. Remove it before provisioning."
-        )
-
-
-def _build_publish_config(config, sharepoint_drive, onedrive_drive, team_id, channels, publisher_only=False):
-    sharepoint_folders = dict(ACL_FOLDERS)
-    onedrive_folders = dict(ACL_FOLDERS)
+def _build_publish_config(config, sharepoint_drive, onedrive_drive, team_id, channels):
+    sharepoint_folders = dict(CONTENT_FOLDERS)
+    onedrive_folders = dict(CONTENT_FOLDERS)
     result = {
         "tenantId": config["tenantId"],
         "publisherUpn": config["publisherUpn"],
         "sharepoint": {
             "driveId": sharepoint_drive,
-            "aclFolders": sharepoint_folders,
+            "folders": sharepoint_folders,
         },
         "onedrive": {
             "driveId": onedrive_drive,
-            "aclFolders": onedrive_folders,
+            "folders": onedrive_folders,
         },
         "teams": {"teamId": team_id, "channels": channels},
     }
-    if not publisher_only:
-        result["restrictedUpn"] = config["restrictedUpn"]
+    if account := config.get("queryUpn") or os.environ.get("IQ_WORKIQ_ACCOUNT"):
+        result["queryUpn"] = account
     return result
 
 
-def provision(config, token, state, publisher_only=False):
+def provision(config, token, state):
     claims, scopes = _graph_token_claims(token)
     if claims.get("tid", "").casefold() != config["tenantId"].casefold():
         raise LiveServiceError("Graph token tenant does not match provision config.")
-    required_scopes = REQUIRED_SCOPES - ({"User.ReadBasic.All"} if publisher_only else set())
-    missing = required_scopes - scopes
+    missing = REQUIRED_SCOPES - scopes
     if missing:
         raise LiveServiceError(
             "Delegated Graph token lacks provisioning scopes: "
@@ -678,7 +610,6 @@ def provision(config, token, state, publisher_only=False):
     context = {
         "tenantId": config["tenantId"],
         "publisherUpn": config["publisherUpn"],
-        "restrictedUpn": None if publisher_only else config["restrictedUpn"],
         "teamDisplayName": config["teamDisplayName"],
     }
     if state.get("context") is not None and state["context"] != context:
@@ -705,68 +636,26 @@ def provision(config, token, state, publisher_only=False):
             "The delegated Graph token must belong to publisherUpn."
         )
     publisher = profile
-    restricted = None if publisher_only else _get_user(config["restrictedUpn"], token)
-    if restricted and publisher["id"] == restricted["id"]:
-        raise LiveServiceError("Publisher and restricted test accounts must be different.")
-    restricted_id = restricted["id"] if restricted else None
-
     team_id = _ensure_team(config, publisher, state, token)
-    _verify_team_members(team_id, publisher["id"], restricted_id, token)
+    _verify_team_owner(team_id, publisher["id"], token)
     channels = {}
     for name in CHANNELS:
         channel_id = _ensure_channel(team_id, name, publisher, state, token)
-        _verify_channel_members(
-            team_id, channel_id, name, publisher["id"], restricted_id, token
-        )
         channels[name] = channel_id
 
     sharepoint_drive = _sharepoint_drive(team_id, token)
     onedrive_drive = _drive(token, "me/drive")
 
-    for acl, path in ACL_FOLDERS.items():
-        sharepoint_item = _ensure_folder(sharepoint_drive, path, state, token)
-        onedrive_item = _ensure_folder(onedrive_drive, path, state, token)
-        if not restricted:
-            continue
-        if acl == "Workshop-Participants":
-            _ensure_read_share(
-                sharepoint_drive,
-                sharepoint_item,
-                restricted,
-                state,
-                token,
-                f"sharepoint:{sharepoint_item}",
-            )
-            _ensure_read_share(
-                onedrive_drive,
-                onedrive_item,
-                restricted,
-                state,
-                token,
-                f"onedrive:{onedrive_item}",
-            )
-        else:
-            _assert_no_user_permission(
-                sharepoint_drive,
-                sharepoint_item,
-                restricted,
-                token,
-                f"SharePoint {acl}",
-            )
-            _assert_no_user_permission(
-                onedrive_drive,
-                onedrive_item,
-                restricted,
-                token,
-                f"OneDrive {acl}",
-            )
+    for path in CONTENT_FOLDERS.values():
+        _ensure_folder(sharepoint_drive, path, state, token)
+        _ensure_folder(onedrive_drive, path, state, token)
 
     return _build_publish_config(
-        config, sharepoint_drive, onedrive_drive, team_id, channels, publisher_only
+        config, sharepoint_drive, onedrive_drive, team_id, channels
     )
 
 
-def _provision_with_lock(config, token, publisher_only=False):
+def _provision_with_lock(config, token):
     with LOCK_PATH.open("a+b") as lock_file:
         if os.name == "nt":
             lock_file.seek(0, os.SEEK_END)
@@ -779,7 +668,7 @@ def _provision_with_lock(config, token, publisher_only=False):
             fcntl.flock(lock_file, fcntl.LOCK_EX)
         try:
             state = _load_state()
-            publish_config = provision(config, token, state, publisher_only)
+            publish_config = provision(config, token, state)
             return publish_config
         finally:
             if os.name == "nt":
@@ -798,12 +687,8 @@ def main():
         help="Local tenant/account config (default: track2/provision-config.local.json).",
     )
     parser.add_argument("--apply", action="store_true", help="Create resources in the configured Microsoft 365 tenant.")
-    parser.add_argument("--interactive", action="store_true", help="Sign in through IQ Workshop Provisioner (publisher-only).")
-    parser.add_argument(
-        "--publisher-only",
-        action="store_true",
-        help="Skip restricted-account sharing and access verification.",
-    )
+    parser.add_argument("--interactive", action="store_true", help="Sign in as the configured publisher.")
+    parser.add_argument("--existing-team-id", help="Explicitly adopt a reviewed private Team; never infer by name.")
     parser.add_argument(
         "--confirm-tenant",
         help="Must exactly match tenantId before writing to Microsoft Graph.",
@@ -821,10 +706,11 @@ def main():
     )
     args = parser.parse_args()
     try:
-        config = _validate_config(
-            json.loads(args.config.read_text(encoding="utf-8")), args.publisher_only
-        )
-        plan = build_plan(config, args.publisher_only)
+        config = _validate_config(json.loads(args.config.read_text(encoding="utf-8")))
+        if args.existing_team_id:
+            from uuid import UUID
+            config["existingTeamId"] = str(UUID(args.existing_team_id))
+        plan = build_plan(config)
         if not args.apply:
             print(json.dumps({"mode": "provision-plan", "plan": plan}, indent=2))
             print("No Microsoft 365 requests were made. Review before --apply.")
@@ -838,11 +724,8 @@ def main():
                 f"Output already exists: {args.output}. Choose another --output or "
                 "explicitly pass --overwrite-output."
             )
-        if args.interactive and not args.publisher_only:
-            raise LiveServiceError("The registered Track2 app supports --interactive with --publisher-only.")
-        scopes = REQUIRED_SCOPES - ({"User.ReadBasic.All"} if args.publisher_only else set())
-        token = publisher_token(config, scopes, interactive=args.interactive)
-        publish_config = _provision_with_lock(config, token, args.publisher_only)
+        token = publisher_token(config, REQUIRED_SCOPES, interactive=args.interactive)
+        publish_config = _provision_with_lock(config, token)
         args.output.parent.mkdir(parents=True, exist_ok=True)
         _save_json(args.output, publish_config)
         print(json.dumps({
@@ -850,12 +733,8 @@ def main():
             "plan": plan,
             "publishConfig": str(args.output),
             "stateFile": str(STATE_PATH.relative_to(ROOT)),
-            "verification": (
-                "Restricted-user access was not tested; effective SharePoint "
-                "permissions must be reviewed before publishing."
-            ),
         }, ensure_ascii=False, indent=2))
-    except (OSError, json.JSONDecodeError, LiveServiceError) as error:
+    except (OSError, ValueError, LiveServiceError) as error:
         print(f"M365 provisioning failed: {error}", file=sys.stderr)
         return 1
     return 0

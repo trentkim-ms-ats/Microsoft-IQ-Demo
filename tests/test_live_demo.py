@@ -1,11 +1,14 @@
 import base64
+import io
 import json
 import os
 import ssl
 import sys
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from unittest.mock import MagicMock, patch
 
 from tools import azure_demo_auth, demo_tls, live_demo
@@ -19,6 +22,87 @@ def graph_token(claims):
 
 
 class LiveDemoTests(unittest.TestCase):
+    def test_split_search_reuses_fabric_without_changing_the_answer_operator_or_subscription(self):
+        azure = azure_demo_auth.AzureDemoIdentity("azure-tenant", "azure@example.test")
+        fabric = azure_demo_auth.AzureDemoIdentity(
+            "00000000-0000-0000-0000-000000000002", "fabric@example.test", "/private/fabric"
+        )
+        settings = {
+            "IQ_SEARCH_USE_FABRIC_IDENTITY": "true", "AZURE_OPENAI_SUBSCRIPTION": "00000000-0000-0000-0000-000000000001",
+            "IQ_FABRIC_TENANT_ID": fabric.tenant, "IQ_FABRIC_ACCOUNT": fabric.account,
+            "IQ_FABRIC_AZURE_CONFIG_DIR": fabric.config_dir,
+        }
+        with patch.dict(os.environ, settings, clear=True), patch.object(
+            azure_demo_auth, "require_fabric_identity", return_value=fabric
+        ):
+            self.assertEqual(azure_demo_auth.search_identity(azure), fabric)
+            self.assertEqual(azure_demo_auth.ontology_identity(azure), fabric)
+            with self.assertRaisesRegex(ValueError, "IQ_SEARCH_SUBSCRIPTION"):
+                azure_demo_auth.search_subscription()
+            os.environ["IQ_SEARCH_SUBSCRIPTION"] = "00000000-0000-0000-0000-000000000002"
+            self.assertEqual(azure_demo_auth.search_subscription(), os.environ["IQ_SEARCH_SUBSCRIPTION"])
+            self.assertNotEqual(azure_demo_auth.search_subscription(), os.environ["AZURE_OPENAI_SUBSCRIPTION"])
+            os.environ["IQ_FABRIC_ACCOUNT"] = ""
+            with self.assertRaisesRegex(ValueError, "complete dedicated Fabric"):
+                azure_demo_auth.search_identity(azure)
+        with patch.dict(os.environ, {"IQ_SEARCH_USE_FABRIC_IDENTITY": "typo"}, clear=True):
+            with self.assertRaisesRegex(ValueError, "true or false"):
+                azure_demo_auth.search_identity(azure)
+
+    def test_fabric_identity_uses_its_cache_for_profile_and_token_without_switching_azure(self):
+        tenant = "00000000-0000-0000-0000-000000000001"
+        with tempfile.TemporaryDirectory() as temporary:
+            env = {
+                "IQ_FABRIC_TENANT_ID": tenant, "IQ_FABRIC_ACCOUNT": "fabric@example.test",
+                "IQ_FABRIC_AZURE_CONFIG_DIR": str(Path(temporary) / "fabric"),
+                "AZURE_CONFIG_DIR": str(Path(temporary) / "azure"),
+            }
+            token = graph_token({"tid": tenant, "upn": "fabric@example.test"})
+            profile = {"tenantId": tenant, "user": {"name": "fabric@example.test"}}
+            with patch.dict(os.environ, env, clear=True), patch.object(
+                azure_demo_auth, "cli_json", side_effect=[profile, token]
+            ) as cli:
+                identity = azure_demo_auth.fabric_identity()
+                self.assertEqual(identity.token(resource="https://api.fabric.microsoft.com"), token)
+                self.assertEqual(os.environ["AZURE_CONFIG_DIR"], env["AZURE_CONFIG_DIR"])
+                self.assertTrue(all(call.kwargs["env"]["AZURE_CONFIG_DIR"] == str(Path(env["IQ_FABRIC_AZURE_CONFIG_DIR"]).resolve())
+                                    for call in cli.call_args_list))
+            for update in (
+                {"IQ_FABRIC_TENANT_ID": ""},
+                {"IQ_FABRIC_AZURE_CONFIG_DIR": env["AZURE_CONFIG_DIR"]},
+                {"IQ_FABRIC_AZURE_CONFIG_DIR": env["AZURE_CONFIG_DIR"] + "/child"},
+                {"IQ_FABRIC_AZURE_CONFIG_DIR": "relative-cache"},
+                {"IQ_FABRIC_AZURE_CONFIG_DIR": str(Path.home() / ".azure-iq-m365-admin")},
+                {"IQ_WORKIQ_ACCOUNT": "fabric@example.test"},
+            ):
+                with self.subTest(update=update), patch.dict(os.environ, env | update, clear=True):
+                    with self.assertRaises(azure_demo_auth.AzureContextError):
+                        azure_demo_auth.fabric_identity()
+            with patch.dict(os.environ, env, clear=True), patch.object(
+                azure_demo_auth, "cli_json", side_effect=[profile, graph_token({"tid": tenant, "upn": "wrong@example.test"})]
+            ):
+                with self.assertRaisesRegex(azure_demo_auth.AzureContextError, "configured Azure demo account"):
+                    azure_demo_auth.fabric_identity().token(resource="https://api.fabric.microsoft.com")
+
+    def test_outlook_search_preserves_message_web_link(self):
+        with patch.object(live_demo, "_json_request", return_value={"value": [{"hitsContainers": [{
+            "hits": [{"resource": {"id": "mail", "subject": "sample", "webLink": "https://outlook.office.com/mail/item"}}],
+        }]}]}):
+            self.assertEqual(live_demo._graph_search("message", "sample", "token")[0]["url"],
+                             "https://outlook.office.com/mail/item")
+
+    def test_legacy_cli_returns_failure_for_unsuccessful_sources(self):
+        for track in ("fabric", "work", "web", "all"):
+            target = {"fabric": "_fabric_query", "work": "_work_search", "web": "_web_search", "all": "run_live"}[track]
+            with (
+                self.subTest(track=track),
+                patch("sys.argv", ["live_demo", "--track", track, "--scenario", "Q1"]),
+                patch.object(live_demo.env_config, "load_env"),
+                patch.object(live_demo, target, return_value={"status": "failed"}),
+                patch("builtins.print"),
+            ):
+                self.assertEqual(live_demo.main(), 1)
+
     def test_https_context_adds_certifi_to_default_trust(self):
         context = MagicMock()
         certifi = SimpleNamespace(where=lambda: "/bundled/public-roots.pem")
@@ -72,6 +156,183 @@ class LiveDemoTests(unittest.TestCase):
         ):
             live_demo._json_request("https://api.fabric.microsoft.com/v1/workspaces")
         urlopen.assert_called_once()
+
+    def test_explicit_mcp_event_stream_selects_one_matching_response(self):
+        response = MagicMock(status=200)
+        response.__enter__.return_value = response
+        response.headers = {"Content-Type": "text/event-stream; charset=utf-8"}
+        response.read.return_value = (b'data: {"jsonrpc":"2.0","method":"notifications/progress"}\n\n'
+                                      b'data: {"jsonrpc":"2.0","id":3,"result":{}}\n\n')
+        with patch.object(live_demo, "create_https_context"), \
+                patch.object(live_demo.urllib.request, "urlopen", return_value=response):
+            self.assertEqual(live_demo._json_request("https://api.fabric.microsoft.com/mcp",
+                             event_stream_response_id=3)["id"], 3)
+            response.read.return_value += b'data: {"jsonrpc":"2.0","id":3,"result":{}}\n\n'
+            with self.assertRaisesRegex(live_demo.LiveServiceError, "exactly one"):
+                live_demo._json_request("https://api.fabric.microsoft.com/mcp", event_stream_response_id=3)
+
+    def test_documented_empty_write_response_requires_explicit_opt_in_and_status_metadata(self):
+        response = MagicMock(status=201)
+        response.__enter__.return_value = response
+        response.read.return_value = b""
+        response.headers = {"ETag": "version"}
+        with patch.object(live_demo, "create_https_context"), \
+                patch.object(live_demo.urllib.request, "urlopen", return_value=response):
+            result = live_demo._json_request(
+                "https://api.fabric.microsoft.com/roles", method="POST",
+                with_metadata=True, allow_empty=True,
+            )
+            self.assertEqual(result, (None, 201, {"ETag": "version"}))
+            for arguments in ({}, {"with_metadata": True}, {"allow_empty": True}):
+                with self.subTest(arguments=arguments), self.assertRaises(live_demo.LiveServiceError):
+                    live_demo._json_request("https://api.fabric.microsoft.com/roles", **arguments)
+
+    def test_json_request_keeps_native_source_error_codes_and_request_id_without_secrets(self):
+        request_id = "47928229-0ce0-40ec-940a-edbef225b3c5"
+        body = {"error": {
+            "code": "", "message": "All retrieval tasks failed; private prompt and bearer-token",
+            "activity": [
+                {"type": "modelQueryPlanning"},
+                {"type": "workIQ", "knowledgeSourceName": "demo-workiq",
+                 "error": {"message": "Failed to acquire token. AADSTS700236; private-token"}},
+            ],
+        }}
+        failure = HTTPError(
+            "https://demo.search.windows.net/retrieve", 502, "Bad Gateway",
+            {"request-id": request_id}, io.BytesIO(json.dumps(body).encode()),
+        )
+        opener = SimpleNamespace(open=MagicMock(side_effect=failure))
+        with (
+            patch.object(live_demo, "create_https_context"),
+            patch.object(live_demo.urllib.request, "build_opener", return_value=opener),
+            self.assertRaises(live_demo.LiveHttpError) as caught,
+        ):
+            live_demo._json_request(failure.url, no_redirect=True)
+        message = str(caught.exception)
+        self.assertIn("demo-workiq: AADSTS700236", message)
+        self.assertIn(request_id, message)
+        self.assertEqual(caught.exception.status, 502)
+        for secret in ("private prompt", "bearer-token", "private-token"):
+            self.assertNotIn(secret, message)
+        opener.open.assert_called_once()
+
+    def test_json_request_preserves_permission_retry_contract_and_rejects_unsafe_diagnostics(self):
+        for body, headers, expected in (
+            (b'{"error":{"code":"PermissionDenied","message":"secret"}}',
+             {"Retry-After": "30"}, "PermissionDenied"),
+            (b'{"error":{"code":"unsafe secret","activity":[{"knowledgeSourceName":"secret value",'
+             b'"error":{"code":"unsafe secret","message":"secret AADSTS70021"}}]}}',
+             {"request-id": "secret-header"}, "source: AADSTS70021"),
+            (b"secret invalid JSON", {}, "See service access and diagnostics."),
+            (b'{"error":null}', {}, "See service access and diagnostics."),
+        ):
+            with self.subTest(body=body):
+                failure = HTTPError(
+                    "https://demo.search.windows.net/retrieve", 403, "Forbidden", headers, io.BytesIO(body),
+                )
+                opener = SimpleNamespace(open=MagicMock(side_effect=failure))
+                with (
+                    patch.object(live_demo, "create_https_context"),
+                    patch.object(live_demo.urllib.request, "build_opener", return_value=opener),
+                    self.assertRaises(live_demo.LiveHttpError) as caught,
+                ):
+                    live_demo._json_request(failure.url, no_redirect=True)
+                self.assertTrue(str(caught.exception).endswith(": " + expected))
+                self.assertNotIn("secret", str(caught.exception))
+                self.assertEqual(caught.exception.retry_after, headers.get("Retry-After"))
+
+    def test_parameter_errors_keep_only_known_api_fields_not_echoed_prompt_or_private_keys(self):
+        for fields, expected in (
+            ({"code": "unknown_parameter", "param": "agent_reference", "message": "private prompt"},
+             "unknown_parameter; parameter=agent_reference"),
+            ({"code": "unknown_parameter", "param": None, "message": "Unknown parameter: 'agent_reference'."},
+             "unknown_parameter; parameter=agent_reference"),
+            ({"code": "unsupported_parameter", "param": "reasoning.effort", "message": "private prompt"},
+             "unsupported_parameter; parameter=reasoning.effort"),
+            ({"code": "unknown_parameter", "param": "private_key", "message": "private prompt"},
+             "unknown_parameter"),
+        ):
+            with self.subTest(fields=fields):
+                self.assertEqual(live_demo._safe_http_error_detail(json.dumps({"error": fields})), expected)
+
+    def test_nested_http_error_signals_do_not_export_messages_or_credentials(self):
+        body = {"error": {
+            "code": "tool_user_error",
+            "message": "private prompt Bearer private-token; HTTP 403: user token required; "
+                       "x-ms-query-source-authorization; AADSTS70021",
+            "innererror": {"code": "PermissionDenied", "statusCode": 403,
+                           "message": "Fabric data agent unauthorized: client_secret=private-secret"},
+        }}
+        failure = HTTPError(
+            "https://demo.services.ai.azure.com/responses", 400, "Bad Request", {},
+            io.BytesIO(json.dumps(body).encode()),
+        )
+        opener = SimpleNamespace(open=MagicMock(side_effect=failure))
+        with patch.object(live_demo, "create_https_context"), \
+                patch.object(live_demo.urllib.request, "build_opener", return_value=opener), \
+                self.assertRaises(live_demo.LiveHttpError) as caught:
+            live_demo._json_request(failure.url, no_redirect=True)
+        self.assertEqual(caught.exception.diagnostics, {
+            "codes": ["AADSTS70021", "PermissionDenied", "tool_user_error"],
+            "httpStatuses": [403],
+            "messageIndicators": ["fabric-data-agent", "missing-token", "permission-denied",
+                                  "source-authorization-header", "user-token"],
+        })
+        for secret in ("private prompt", "private-token", "private-secret"):
+            self.assertNotIn(secret, json.dumps(caught.exception.diagnostics))
+
+    def test_nested_tool_client_status_is_preserved_without_echoing_arguments(self):
+        result = live_demo._http_error_diagnostics(json.dumps({"error": {
+            "code": "tool_user_error",
+            "message": "Error invoking tool: MCP error: 400 Bad Request; "
+                       "invalid arguments; private prompt Bearer private-token",
+        }}))
+        self.assertEqual(result["httpStatuses"], [400])
+        self.assertEqual(result["messageIndicators"], [
+            "bad-request", "invalid-tool-arguments", "mcp-error", "tool-invocation-error",
+        ])
+        self.assertNotIn("private", json.dumps(result))
+
+    def test_onelake_xml_and_flat_fabric_error_keep_only_safe_codes_and_signals(self):
+        for payload, code in (
+            ('<Error><Code>InvalidHeaderValue</Code><Message>private-token; invalid arguments</Message></Error>',
+             "InvalidHeaderValue"),
+            (json.dumps({"errorCode": "InsufficientPrivileges", "message": "private-user forbidden"}),
+             "InsufficientPrivileges"),
+        ):
+            with self.subTest(payload=payload):
+                result = live_demo._http_error_diagnostics(payload)
+                self.assertEqual(result["codes"], [code])
+                self.assertNotIn("private", json.dumps(result))
+        self.assertEqual(live_demo._http_error_diagnostics("<Error>invalid"), {})
+        self.assertEqual(live_demo._http_error_diagnostics("<Other><Code>NotAnError</Code></Other>"), {})
+
+    def test_arm_error_explains_failed_resource_request_without_logging_credentials(self):
+        body = {"error": {"code": "BadRequest", "message": (
+            "If-None-Match is not supported for this resource. "
+            "Bearer bearer-secret; access_token='access-secret'; clientSecret=\"client-secret\"; "
+            "api-key=key-secret; password=password-secret; admin@demo.example; "
+            "eyJheader.payload.signature"
+        )}}
+        for host in ("management.azure.com", "demo.search.windows.net"):
+            with self.subTest(host=host):
+                failure = HTTPError(
+                    f"https://{host}/resource", 400, "Bad Request", {},
+                    io.BytesIO(json.dumps(body).encode()),
+                )
+                opener = SimpleNamespace(open=MagicMock(side_effect=failure))
+                with patch.object(live_demo, "create_https_context"), \
+                        patch.object(live_demo.urllib.request, "build_opener", return_value=opener), \
+                        self.assertRaises(live_demo.LiveHttpError) as caught:
+                    live_demo._json_request(
+                        failure.url, token="access-secret", api_key="key-secret", no_redirect=True,
+                    )
+                message = str(caught.exception)
+                self.assertIn("BadRequest", message)
+                self.assertEqual("If-None-Match is not supported" in message, host == "management.azure.com")
+                for secret in ("bearer-secret", "access-secret", "client-secret", "key-secret",
+                               "password-secret", "admin@demo.example", "eyJheader.payload.signature"):
+                    self.assertNotIn(secret, message)
 
     def test_all_live_scenarios_match_track3_queries(self):
         scenarios = live_demo._read_json("track4/scenarios.json")
@@ -185,20 +446,25 @@ class LiveDemoTests(unittest.TestCase):
         self.assertEqual(sent["sources"]["work"]["status"], "skipped")
         self.assertNotIn("work", sent)
 
-    def test_separate_profile_rejects_the_track2_tenant_before_access(self):
+    def test_pinned_profile_accepts_single_tenant_and_shared_operator_without_access(self):
         tenant = "00000000-0000-0000-0000-000000000001"
         with (
             patch.dict(os.environ, {
                 "AZURE_CONFIG_DIR": "/tmp/iq-separate-cache",
                 "IQ_AZURE_TENANT_ID": tenant, "IQ_M365_TENANT_ID": tenant,
-                "IQ_AZURE_ACCOUNT": "azure@example.com", "IQ_M365_ACCOUNT": "publisher@example.com",
+                "IQ_AZURE_ACCOUNT": "operator@example.com", "IQ_M365_ACCOUNT": "operator@example.com",
             }, clear=True),
             patch.object(azure_demo_auth, "TRACK2_CONFIG") as config,
             patch.object(azure_demo_auth, "cli_json") as az,
         ):
             config.is_file.return_value = False
-            with self.assertRaisesRegex(azure_demo_auth.AzureContextError, "tenant must differ"):
-                azure_demo_auth.separate_identity()
+            self.assertEqual(
+                azure_demo_auth.separate_identity(),
+                azure_demo_auth.AzureDemoIdentity(tenant, "operator@example.com"),
+            )
+            with patch.dict(os.environ, {"IQ_M365_TENANT_ID": "invalid"}):
+                with self.assertRaisesRegex(azure_demo_auth.AzureContextError, "UUID"):
+                    azure_demo_auth.separate_identity()
             az.assert_not_called()
 
     def test_separate_profile_checks_cli_and_token_identity(self):
@@ -254,6 +520,24 @@ class LiveDemoTests(unittest.TestCase):
         self.assertEqual(result["rows"], [{"orders": 1}])
         self.assertNotIn("Connection Timeout", connect.call_args.args[0])
         self.assertEqual(connect.call_args.kwargs, {"timeout": 30, "token_provider": azure})
+
+    def test_sql_uses_the_fabric_override_instead_of_the_foundry_operator(self):
+        connect = MagicMock()
+        connection = connect.return_value.__enter__.return_value
+        cursor = connection.cursor.return_value
+        cursor.fetchone.return_value = ("fabric@example.test",)
+        cursor.description = [("orders",)]
+        cursor.fetchall.return_value = [(1,)]
+        fabric = azure_demo_auth.AzureDemoIdentity("fabric-tenant", "fabric@example.test", "/private/fabric")
+        azure = azure_demo_auth.AzureDemoIdentity("azure-tenant", "azure@example.test")
+        with (
+            patch.dict(sys.modules, {"mssql_python": SimpleNamespace(connect=connect)}),
+            patch.object(live_demo, "fabric_identity", return_value=fabric) as select,
+        ):
+            result = live_demo._fabric_query("Q1", azure=azure, target=("demo.example.com", "demo"))
+        select.assert_called_once_with(azure)
+        self.assertEqual(connect.call_args.kwargs["token_provider"], fabric)
+        self.assertEqual(result["identity"], "fabric@example.test")
 
     def test_foundry_retries_only_bounded_transient_http_errors(self):
         for status, after, sleeps in ((429, "3", [3, 3]), (503, None, [1, 2]), (503, "31", []), (403, None, [])):

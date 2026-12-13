@@ -116,11 +116,23 @@ def grant(config, state, admin_upn, full_demo=False):
         raise LiveServiceError("Multiple grants exist for the publisher; review them manually.")
     if existing:
         consent = existing[0]
-        if set((consent.get("scope") or "").split()) != scopes:
-            raise LiveServiceError(
-                "The publisher's existing grant differs; refusing to alter it."
-            )
-        status = "already-granted"
+        current_scopes = set((consent.get("scope") or "").split())
+        if current_scopes == scopes:
+            status = "already-granted"
+        elif full_demo and current_scopes == scopes - {"Chat.Read"}:
+            if not consent.get("id"):
+                raise LiveServiceError("The publisher grant is missing its ID; no consent write was started.")
+            grant_url = f"{GRAPH_API}/oauth2PermissionGrants/{urllib.parse.quote(consent['id'], safe='')}"
+            current = _graph("get", grant_url)
+            if any(current.get(key) != consent.get(key) for key in ("id", "scope", *expected)):
+                raise LiveServiceError("Publisher consent changed before the Chat.Read upgrade; no write was started.")
+            _graph("patch", grant_url, {"scope": " ".join(sorted(scopes))})
+            consent = _graph("get", grant_url)
+            if consent.get("id") != existing[0]["id"]:
+                raise LiveServiceError("Graph did not preserve the publisher grant ID.")
+            status = "upgraded"
+        else:
+            raise LiveServiceError("The publisher's existing grant differs; refusing to alter it.")
     else:
         try:
             consent = _graph("post", f"{GRAPH_API}/oauth2PermissionGrants", {
@@ -163,10 +175,11 @@ def main():
     parser.add_argument("--login", action="store_true", help="Sign in interactively.")
     parser.add_argument("--apply", action="store_true", help="Grant consent for the configured publisher.")
     parser.add_argument("--confirm-tenant", help="Exact configured tenant ID.")
-    parser.add_argument("--full-demo", action="store_true", help="Match an app registered with --full-demo.")
+    parser.add_argument("--full-demo", action="store_true",
+                        help="Match the full-demo app; approved apply may add only missing Chat.Read to a legacy publisher grant.")
     args = parser.parse_args()
     try:
-        config = _validate_config(json.loads(args.config.read_text(encoding="utf-8")), True)
+        config = _validate_config(json.loads(args.config.read_text(encoding="utf-8")))
         state = json.loads(args.state.read_text(encoding="utf-8"))
         if not isinstance(state, dict) or not state.get("clientId"):
             raise LiveServiceError("App state is invalid or missing a client ID.")
@@ -179,6 +192,8 @@ def main():
                 "consentType": "Principal",
                 "publisher": config["publisherUpn"],
                 "delegatedGraphPermissions": sorted(FULL_DEMO_SCOPES if args.full_demo else SCOPES),
+                "existingGrantUpgrade": "Only missing Chat.Read for the configured publisher; no other grants are changed."
+                if args.full_demo else "none",
             }, indent=2))
             return 0
         if args.confirm_tenant != config["tenantId"]:

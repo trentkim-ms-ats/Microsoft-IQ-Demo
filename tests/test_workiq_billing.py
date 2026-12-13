@@ -1,4 +1,5 @@
 import contextlib
+import copy
 import io
 import json
 import os
@@ -9,7 +10,7 @@ from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 from uuid import UUID
 
-from tools import env_config, provision_workiq_billing as setup, workiq_billing as billing
+from tools import env_config, live_demo, provision_workiq_billing as setup, workiq_billing as billing
 
 
 USER, POLICY, GROUP, SUBSCRIPTION, OTHER = (str(UUID(int=n)) for n in range(1, 6))
@@ -30,6 +31,57 @@ NAMED = [*DISCOVER, "--billing-policy-name", DISPLAY_NAME, "--billing-group-name
 
 
 class WorkIQBillingTests(unittest.TestCase):
+    def test_approved_missing_resource_group_is_created_once_before_policy_creation(self):
+        target = billing.BillingTarget.parse(SUBSCRIPTION, "approved", "UnitedStates", "250")
+        group = {
+            "id": f"/subscriptions/{SUBSCRIPTION}/resourceGroups/approved",
+            "location": "eastus", "tags": {"iq-demo-track": "workiq-billing"},
+        }
+        profile = {"id": SUBSCRIPTION, "tenantId": M365, "state": "Enabled", "user": {"name": ADMIN}}
+        with (
+            patch.object(setup.auth, "cli_json", return_value=profile),
+            patch.object(setup.auth.AzureDemoIdentity, "token", return_value="arm-token"),
+            patch.object(live_demo, "_json_request", side_effect=[
+                live_demo.LiveHttpError("missing group", 404, None), group, group,
+            ]) as request,
+        ):
+            self.assertTrue(setup._verify_azure_target(M365, ADMIN, "/isolated/admin", target,
+                                                     create_resource_group=True))
+        self.assertEqual([row.kwargs.get("method", "GET") for row in request.call_args_list], ["GET", "PUT", "GET"])
+        self.assertEqual(request.call_args_list[1].kwargs["extra_headers"], {"If-None-Match": "*"})
+        with (
+            patch.object(setup.auth, "cli_json", return_value=profile),
+            patch.object(setup.auth.AzureDemoIdentity, "token", return_value="arm-token"),
+            patch.object(live_demo, "_json_request", return_value=group) as request,
+        ):
+            self.assertFalse(setup._verify_azure_target(M365, ADMIN, "/isolated/admin", target,
+                                                      create_resource_group=True))
+        request.assert_called_once()
+
+    def test_resource_group_authorization_errors_never_become_create_requests(self):
+        target = billing.BillingTarget.parse(SUBSCRIPTION, "approved", "UnitedStates", "250")
+        profile = {"id": SUBSCRIPTION, "tenantId": M365, "state": "Enabled", "user": {"name": ADMIN}}
+        with (
+            patch.object(setup.auth, "cli_json", return_value=profile),
+            patch.object(setup.auth.AzureDemoIdentity, "token", return_value="arm-token"),
+            patch.object(live_demo, "_json_request", side_effect=live_demo.LiveHttpError("forbidden", 403, None)) as request,
+            self.assertRaises(live_demo.LiveHttpError),
+        ):
+            setup._verify_azure_target(M365, ADMIN, "/isolated/admin", target, create_resource_group=True)
+        request.assert_called_once()
+
+    def test_wizard_can_review_a_missing_group_without_creating_it(self):
+        target = billing.BillingTarget.parse(SUBSCRIPTION, "approved", "UnitedStates", "250")
+        profile = {"id": SUBSCRIPTION, "tenantId": M365, "state": "Enabled", "user": {"name": ADMIN}}
+        with (
+            patch.object(setup.auth, "cli_json", return_value=profile),
+            patch.object(setup.auth.AzureDemoIdentity, "token", return_value="arm-token"),
+            patch.object(live_demo, "_json_request", side_effect=live_demo.LiveHttpError("missing", 404, None)) as request,
+        ):
+            self.assertIsNone(setup._verify_azure_target(M365, ADMIN, "/isolated/admin", target,
+                                                       allow_missing_resource_group=True))
+        request.assert_called_once()
+
     def setUp(self):
         self.graph = Mock(request=Mock(side_effect=self.request), collection=Mock(side_effect=self.collection))
         self.policy = {
@@ -208,6 +260,189 @@ class WorkIQBillingTests(unittest.TestCase):
     def _creation_settings(self):
         return {setup.GROUP: GROUP, **dict(zip(setup.COORDINATES, (SUBSCRIPTION, "approved", "UnitedStates", "250")))}
 
+    def _existing_settings(self):
+        self.policy.update({
+            "@odata.type": "#microsoft.graph.allUsersSpendingPolicy",
+            "periodLimit": {"@odata.type": "#microsoft.graph.unlimitedCostManagementQuantity", "unit": "copilotCredit"},
+        })
+        self.service_settings.append({"serviceId": "cowork", "state": "enabled"})
+        review = billing.effective_policy_review(self.graph, M365, USER)
+        return {billing.MODE: "existing-effective", setup.POLICY: POLICY, billing.REVIEW: billing.review_digest(review)}
+
+    def test_existing_all_users_unlimited_policy_is_verified_without_any_writes_or_azure_access(self):
+        self._configure_cli(self._existing_settings())
+        before = self.env.read_bytes()
+        self.graph.request.reset_mock()
+        self.graph.collection.reset_mock()
+        code, result = self._cli([])
+        self.assertEqual((code, result["status"], result["mode"]), (0, "ready", "existing-effective"))
+        self.assertEqual(result["review"]["policy"]["periodLimit"], self.policy["periodLimit"])
+        self.assertIsNone(result["review"]["assignedGroupIds"])
+        self.assertFalse(result["cloudChanges"])
+        self.assertTrue(all(call.args[0] == "GET" for call in self.graph.request.call_args_list))
+        self.assertEqual([call.args[0] for call in self.graph.collection.call_args_list],
+                         ["/organization?$select=id", f"/users/{USER}/transitiveMemberOf", POLICY_URL + "/serviceSettings"])
+        self.auth.assert_called_once_with(M365, ADMIN, self.cache, read_only=True)
+        self.azure.assert_not_called()
+        self.assertEqual(self.env.read_bytes(), before)
+        self.assertFalse(self.applied)
+
+    def test_existing_reuse_rejects_writes_missing_approval_and_pending_reservations_before_auth(self):
+        self._configure_cli(self._existing_settings())
+        for args in (APPLY, ["--configure"], DISCOVER, [*APPLY, "--create-group-name", "new"],
+                     [*APPLY, "--create-resource-group"]):
+            with self.subTest(args=args):
+                code, result = self._cli(args)
+                self.assertEqual(code, 2)
+                self.assertIn("read-only", result["error"])
+        code, result = self._cli([], **{billing.REVIEW: ""})
+        self.assertEqual(code, 2)
+        self.assertIn("explicitly approve", result["error"])
+        for key in billing.PENDING:
+            code, result = self._cli([], **{key: OTHER})
+            self.assertEqual(code, 2)
+            self.assertIn("pending", result["error"])
+        self.auth.assert_not_called()
+        self.assertFalse(self.applied)
+
+    def test_existing_reuse_rechecks_entitlement_identity_policy_and_reviewed_details(self):
+        self._configure_cli(self._existing_settings())
+        original_policy, original_balance = copy.deepcopy(self.policy), copy.deepcopy(self.balance)
+        for mutate, error in (
+            (lambda: self.policy.update(periodLimit={"@odata.type": billing.LIMITED_CREDITS, "value": 500}), "changed"),
+            (lambda: self.balance["serviceBalances"][0].update(spendingPolicyId=OTHER), "saved policy ID"),
+            (lambda: self.balance["serviceBalances"][0].update(isConsumptionAllowed=False), "does not allow"),
+            (lambda: self.balance.update(unevaluatedServices=[{"serviceId": "workIQ"}]), "complete"),
+            (lambda: self.balance.update(serviceBalances=[]), "No effective"),
+            (lambda: self.balance.update(id=OTHER), "different user"),
+            (lambda: self.policy["billingInstrument"].update(provisioningStatus="inProgress"), "provisioning"),
+        ):
+            with self.subTest(error=error):
+                self.policy, self.balance = copy.deepcopy(original_policy), copy.deepcopy(original_balance)
+                mutate()
+                before = self.env.read_bytes()
+                code, result = self._cli([])
+                self.assertEqual(code, 2)
+                self.assertIn(error, result["error"])
+                self.assertEqual(self.env.read_bytes(), before)
+        self.policy, self.balance = original_policy, original_balance
+        self.errors[("GET", BALANCE)] = setup.wi.ProvisionError("Graph GET returned HTTP 403; unverified")
+        code, result = self._cli([])
+        self.assertEqual(code, 2)
+        self.assertIn("403", result["error"])
+        self.assertFalse(self.applied)
+        self.azure.assert_not_called()
+
+    def test_read_only_review_uses_only_read_scopes_on_preconsented_app(self):
+        with patch.dict(os.environ, {"IQ_WORKIQ_PROVISIONING_CLIENT_ID": OTHER}, clear=True), \
+                patch.object(setup.wi, "_approved_admin_graph", return_value=self.graph) as authenticate:
+            self.assertIs(setup._admin_graph(None, M365, ADMIN, "/admin", apply=False, create=False, review=True), self.graph)
+        authenticate.assert_called_once_with(
+            M365, ADMIN, OTHER, {"User.Read", "Directory.Read.All", billing.USER_READ_SCOPE, billing.POLICY_READ_SCOPE},
+            read_only=True,
+        )
+
+    def test_configuration_saves_only_reviewed_inputs_without_graph_writes(self):
+        self._configure_cli({})
+        before = self._saved()
+        with (
+            patch.object(setup.sys.stdin, "isatty", return_value=True),
+            patch("builtins.input", side_effect=[OTHER, SUBSCRIPTION, "approved", "UnitedStates", "250", "", GROUP_NAME, "y"]),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            code, result = self._cli(["--configure"])
+        self.assertEqual((code, result["status"], result["cloudChanges"]), (0, "configured", False))
+        saved = self._saved()
+        for key, value in before.items():
+            self.assertEqual(saved[key], value)
+        self.assertEqual(saved["IQ_WORKIQ_PROVISIONING_CLIENT_ID"], OTHER)
+        self.assertEqual(saved["IQ_WORKIQ_MONTHLY_CREDITS"], "250")
+        self.assertEqual(saved["IQ_WORKIQ_BILLING_SUBSCRIPTION_ID"], SUBSCRIPTION)
+        self.assertIn(GROUP_NAME, result["reviewBeforeRunning"])
+        self.assertFalse(result["authorizationVerified"])
+        self.assertEqual(self.env.stat().st_mode & 0o777, 0o600)
+        self.auth.assert_not_called()
+        self.graph.request.assert_not_called()
+
+    def test_configuration_rejects_an_unapproved_limit_or_cancellation_without_saving(self):
+        self._configure_cli({})
+        before = self.env.read_bytes()
+        for limit, remaining, error in (
+            ("0", [], "positive whole-number"),
+            ("250", [GROUP, "n"], "cancelled"),
+        ):
+            with (
+                self.subTest(limit=limit),
+                patch.object(setup.sys.stdin, "isatty", return_value=True),
+                patch("builtins.input", side_effect=[OTHER, SUBSCRIPTION, "approved", "UnitedStates", limit, *remaining]),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                code, result = self._cli(["--configure"])
+            self.assertEqual(code, 2)
+            self.assertIn(error, result["error"])
+            self.assertEqual(self.env.read_bytes(), before)
+        self.auth.assert_not_called()
+        self.graph.request.assert_not_called()
+
+    def test_configuration_blocks_foreign_billing_targets_and_existing_policies(self):
+        self._configure_cli({})
+        before = self.env.read_bytes()
+        self.azure.side_effect = [{"id": SUBSCRIPTION, "tenantId": AZURE, "state": "Enabled", "user": {"name": ADMIN}}]
+        with (
+            patch.object(setup.sys.stdin, "isatty", return_value=True),
+            patch("builtins.input", side_effect=[OTHER, SUBSCRIPTION, "approved", "UnitedStates", "250", GROUP]),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            code, result = self._cli(["--configure"])
+        self.assertEqual(code, 2)
+        self.assertIn("M365 admin session", result["error"])
+        self.assertEqual(self.env.read_bytes(), before)
+        env_config.write_env_defaults({setup.POLICY: POLICY}, environ={})
+        with patch.object(setup.sys.stdin, "isatty", return_value=True), patch("builtins.input") as prompt:
+            code, result = self._cli(["--configure"])
+        self.assertEqual(code, 2)
+        self.assertIn("reconciliation", result["error"])
+        prompt.assert_not_called()
+
+    def test_configuration_detects_a_policy_added_while_the_save_prompt_was_open(self):
+        self._configure_cli({})
+        answers = iter([OTHER, SUBSCRIPTION, "approved", "UnitedStates", "250", GROUP])
+
+        def answer(prompt):
+            if prompt.startswith("Save only"):
+                env_config.write_env_defaults({setup.POLICY: POLICY}, environ={})
+                return "y"
+            return next(answers)
+
+        with (
+            patch.object(setup.sys.stdin, "isatty", return_value=True),
+            patch("builtins.input", side_effect=answer),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            code, result = self._cli(["--configure"])
+        self.assertEqual(code, 2)
+        self.assertIn("changed during login", result["error"])
+        self.assertEqual(self._saved()[setup.POLICY], POLICY)
+        self.assertNotIn("IQ_WORKIQ_MONTHLY_CREDITS", self._saved())
+        self.assertNotIn("IQ_WORKIQ_PROVISIONING_CLIENT_ID", self._saved())
+
+    def test_configuration_requires_a_terminal_and_rejects_process_overrides(self):
+        self._configure_cli({})
+        before = self.env.read_bytes()
+        with patch.object(setup.sys.stdin, "isatty", return_value=False), patch("builtins.input") as prompt:
+            code, result = self._cli(["--configure"])
+            prompt.assert_not_called()
+        self.assertEqual(code, 2)
+        self.assertIn("interactive terminal", result["error"])
+        with patch.object(setup.sys.stdin, "isatty", return_value=True), patch("builtins.input") as prompt:
+            code, result = self._cli(["--configure"], IQ_WORKIQ_MONTHLY_CREDITS="50")
+            prompt.assert_not_called()
+        self.assertEqual(code, 2)
+        self.assertIn("process overrides", result["error"])
+        self.assertEqual(self.env.read_bytes(), before)
+        self.auth.assert_not_called()
+        self.azure.assert_not_called()
+
     def test_create_saves_its_id_before_provisioning_and_resumes_with_the_same_policy(self):
         self._configure_cli(self._creation_settings())
         self.balance["serviceBalances"].clear()
@@ -251,6 +486,22 @@ class WorkIQBillingTests(unittest.TestCase):
         self.assertEqual(self._cli()[1]["assignment"], "verified")
         self.assertEqual(len(self.applied), 2)
         self.assertEqual(self.azure.call_count, 2)
+        code, resumed = self._cli([*APPLY, "--create-resource-group"])
+        self.assertEqual(code, 0)
+        self.assertEqual(resumed["billingResourceGroupCreation"], "not-needed-for-pinned-policy")
+        self.assertEqual(self.azure.call_count, 2)
+        self.assertEqual(len(self.applied), 2)
+
+    def test_single_tenant_billing_reuses_only_verified_policy_and_query_user(self):
+        self._configure_cli({setup.GROUP: GROUP, setup.POLICY: POLICY, "IQ_AZURE_TENANT_ID": M365})
+        self.assigned[:] = [{"id": GROUP}]
+        code, result = self._cli()
+        self.assertEqual((code, result["effectiveBilling"]), (0, "verified"))
+        self.assertFalse(self.applied)
+        code, result = self._cli(**{"IQ_WORKIQ_ACCOUNT": ADMIN})
+        self.assertEqual(code, 2)
+        self.assertIn("non-admin query user", result["error"])
+        self.assertFalse(self.applied)
 
     def test_missing_approval_settings_and_delegated_scopes_stop_before_writes(self):
         self._configure_cli({})

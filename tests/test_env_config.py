@@ -133,7 +133,7 @@ class EnvConfigTests(unittest.TestCase):
             self.assertEqual(external, {"IQ_SEARCH_NAME": ""})
         contents = self.path.read_text()
         self.assertIn("IQ_SEARCH_NAME=\n", contents)
-        self.assertIn("# Dedicated Ontology and Work IQ knowledge bases\n", contents)
+        self.assertIn("# Legacy dedicated KB names are retained; unified provisioning never overwrites them.\n", contents)
         loaded = {}
         env_config.load_env(self.path, environ=loaded)
         for key in PROVISION_KEYS[1:]:
@@ -223,6 +223,33 @@ class EnvConfigTests(unittest.TestCase):
                         ids, self.path, environ={}, fill_empty=True, match_existing=expected,
                     )
                 self.assertEqual(self.path.read_bytes(), original)
+
+    def test_explicit_replacement_preserves_unrelated_bytes_and_can_clear_a_stale_target(self):
+        self.path.write_bytes(
+            b"# private\r\nIQ_AZURE_ACCOUNT=keep@example.test\r\n"
+            b"IQ_FABRIC_ACCOUNT=old@example.test # selected B\r\nIQ_SEARCH_SUBSCRIPTION=old-subscription\r\n"
+        )
+        values = {"IQ_FABRIC_ACCOUNT": "new@example.test", "IQ_SEARCH_SUBSCRIPTION": ""}
+        previous = {"IQ_FABRIC_ACCOUNT": "old@example.test", "IQ_SEARCH_SUBSCRIPTION": "old-subscription"}
+        self.assertEqual(env_config.write_env_defaults(
+            values, self.path, environ={}, replace_existing=previous,
+        ), tuple(values))
+        self.assertEqual(self.path.read_bytes(), (
+            b"# private\r\nIQ_AZURE_ACCOUNT=keep@example.test\r\n"
+            b"IQ_FABRIC_ACCOUNT=new@example.test # selected B\r\nIQ_SEARCH_SUBSCRIPTION=''\r\n"
+        ))
+
+    def test_replacement_refuses_stale_snapshot_and_process_overrides_without_partial_writes(self):
+        original = b"IQ_FABRIC_ACCOUNT=old@example.test\nIQ_SEARCH_SUBSCRIPTION=old-subscription\n"
+        self.path.write_bytes(original)
+        values = {"IQ_FABRIC_ACCOUNT": "new@example.test", "IQ_SEARCH_SUBSCRIPTION": "new-subscription"}
+        for previous, overrides in (
+            ({"IQ_FABRIC_ACCOUNT": "old@example.test", "IQ_SEARCH_SUBSCRIPTION": "changed"}, {}),
+            ({"IQ_FABRIC_ACCOUNT": "old@example.test"}, {"IQ_FABRIC_ACCOUNT": ""}),
+        ):
+            with self.subTest(previous=previous, overrides=overrides), self.assertRaises(env_config.EnvConfigError):
+                env_config.write_env_defaults(values, self.path, environ=overrides, replace_existing=previous)
+            self.assertEqual(self.path.read_bytes(), original)
 
     @unittest.skipUnless(env_config.fcntl is not None, "requires file locking")
     def test_fill_serializes_concurrent_writers(self):
