@@ -14,17 +14,20 @@ from uuid import UUID
 from zipfile import BadZipFile
 from xml.etree.ElementTree import ParseError
 
-from tools import azure_demo_auth as auth, check_demo, env_config, fabric_graph, live_demo, m365_auth
+from tools import azure_demo_auth as auth, browser_auth, check_demo, env_config, fabric_graph, live_demo, m365_auth
 from tools import provision_foundry_iq as search, provision_m365, provision_track3_foundry as models
-from tools import provision_workiq_auth, provision_workiq_billing, publish_m365, verify_m365
+from tools import provision_workiq_auth, provision_workiq_billing, publish_m365, sql_runtime, verify_m365
+from tools import provision_fabric_capacity
 from tools.run_track4_demo import _dedicated_target
 from track1 import run_track1
 
 ROOT = live_demo.ROOT
 LOGIN_PROFILES = {
     "azure": ("IQ_AZURE_TENANT_ID", "IQ_AZURE_ACCOUNT", "AZURE_CONFIG_DIR"),
+    "fabric": ("IQ_FABRIC_TENANT_ID", "IQ_FABRIC_ACCOUNT", "IQ_FABRIC_AZURE_CONFIG_DIR"),
     "m365-publisher": ("IQ_M365_TENANT_ID", "IQ_M365_ACCOUNT", "IQ_M365_AZURE_CONFIG_DIR"),
     "m365-admin": ("IQ_M365_TENANT_ID", "IQ_M365_ADMIN_ACCOUNT", "IQ_M365_ADMIN_AZURE_CONFIG_DIR"),
+    "workiq-query": ("IQ_M365_TENANT_ID", "IQ_WORKIQ_ACCOUNT", "IQ_WORKIQ_QUERY_AZURE_CONFIG_DIR"),
 }
 M365_CACHE_DEFAULTS = {
     "IQ_M365_AZURE_CONFIG_DIR": ".azure-iq-m365-publisher",
@@ -35,8 +38,10 @@ M365_STAGES = {
     "m365-targets": "provision_m365", "m365-publish": "publish_m365",
 }
 WORKIQ_STAGES = ("workiq-user", "workiq-billing", "workiq-auth")
-STAGES = ("fabric", *M365_STAGES, "track3-model", "track4-model", "search", *WORKIQ_STAGES, "knowledge")
+STAGES = ("fabric-capacity", "fabric", *M365_STAGES, "track3-model", "track4-model", "search-model",
+          "search", *WORKIQ_STAGES, "knowledge", "track4-agent")
 FABRIC_KEYS = ("FABRIC_LAKEHOUSE_ID", "FABRIC_ONTOLOGY_ID", "FABRIC_GRAPH_MODEL_ID")
+APP_PROFILES = ("administrator", "publisher", "query", "workiq")
 
 
 def _required(key):
@@ -56,18 +61,20 @@ def _uuid(key):
 
 def _m365_config(path):
     config = json.loads(path.read_bytes())
+    _uuid("IQ_AZURE_TENANT_ID")
     tenant = str(_uuid("IQ_M365_TENANT_ID"))
     if (
-        tenant == str(_uuid("IQ_AZURE_TENANT_ID")) or not isinstance(config, dict)
+        not isinstance(config, dict)
         or config.get("tenantId") != tenant
         or str(config.get("publisherUpn", "")).casefold() != _required("IQ_M365_ACCOUNT").casefold()
     ):
-        raise ValueError(f"{path.name} must pin the separate M365 tenant and publisher selected in .env.")
+        raise ValueError(f"{path.name} must pin the M365 tenant and publisher selected in .env.")
     return config
 
 
-def _cache_path(key):
-    value = os.environ.get(key, "").strip()
+def _cache_path(key, values=None):
+    values = os.environ if values is None else values
+    value = values.get(key, "").strip()
     if value:
         return Path(value)
     if key in M365_CACHE_DEFAULTS:
@@ -75,16 +82,20 @@ def _cache_path(key):
     return None
 
 
-def _isolated_cache(key):
-    path = _cache_path(key)
+def _isolated_cache(key, values=None):
+    values = os.environ if values is None else values
+    path = _cache_path(key, values)
     if path is None:
         raise ValueError(f"Set {key} in .env or the process environment.")
     if not path.is_absolute():
         raise ValueError(f"Set {key} to a full absolute path; .env does not expand $HOME.")
     cache = path.resolve()
     blocked = [(Path.home() / ".azure").resolve(), ROOT.resolve()]
-    for _, _, other_key in LOGIN_PROFILES.values():
-        if other_key != key and (other_path := _cache_path(other_key)) is not None:
+    for other_key in auth.CACHE_PROFILES:
+        if other_key != key and (other_path := _cache_path(other_key, values)) is not None:
+            if (cache == other_path.expanduser().resolve()
+                    and auth.same_cache_identity(key, other_key, values)):
+                continue
             blocked.append(other_path.expanduser().resolve())
     if any(cache.is_relative_to(other) or other.is_relative_to(cache) for other in blocked):
         raise ValueError(f"Set {key} to a distinct demo Azure CLI cache outside the repository.")
@@ -119,6 +130,8 @@ def _login(profile, original_env):
     tenant = str(_uuid(tenant_key))
     if profile == "azure":
         auth.require_separate_identity()
+    elif profile == "fabric":
+        auth.require_fabric_identity()
     else:
         _m365_config(auth.TRACK2_CONFIG)
 
@@ -133,6 +146,19 @@ def _login(profile, original_env):
     if not re.fullmatch(r"[^@\s]+@[^@\s]+", account):
         raise ValueError(f"Set {account_key} to the user's sign-in UPN for interactive login.")
 
+    if auth.single_tenant():
+        identity = auth.AzureDemoIdentity(tenant, account.casefold(), str(cache))
+        try:
+            token = identity.token(resource="https://management.azure.com/")
+        except auth.AzureContextError as error:
+            print(f"The pinned {profile} session needs sign-in: {error}", file=sys.stderr, flush=True)
+        else:
+            if profile == "workiq-query" and str(auth.token_claims(token).get("oid", "")).casefold() != str(
+                _uuid("IQ_WORKIQ_USER_OID")
+            ):
+                raise ValueError("The cached query identity differs from the pinned user object ID.")
+            print(f"Reused the verified {profile} session for {account}; no browser login.")
+            return 0
     cache.mkdir(mode=0o700, parents=True, exist_ok=True)
     env = dict(os.environ, AZURE_CONFIG_DIR=str(cache))
     command = ["az", "login", "--tenant", tenant, "--output", "none"]
@@ -143,6 +169,12 @@ def _login(profile, original_env):
         raise ValueError(f"Azure CLI login failed for {profile}.")
     identity = auth.AzureDemoIdentity(tenant, account.casefold())
     identity.verify_profile(auth.cli_json("account", "show", env=env))
+    if profile == "workiq-query":
+        token = auth.AzureDemoIdentity(tenant, account.casefold(), str(cache)).token(
+            resource="https://management.azure.com/",
+        )
+        if str(auth.token_claims(token).get("oid", "")).casefold() != str(_uuid("IQ_WORKIQ_USER_OID")):
+            raise ValueError("The signed-in query identity differs from the pinned user object ID.")
     if save_admin:
         env_config.save_confirmed_defaults({account_key: account}, original_env)
         print(f"Saved {account_key} in .env.")
@@ -150,8 +182,110 @@ def _login(profile, original_env):
     return 0
 
 
+def _login_apps(profiles=APP_PROFILES, *, interactive=True, defer_consent=False):
+    """Prepare available preapproved app sessions; never register apps or grant consent."""
+    from tools import foundry_workiq, register_m365_app
+    from wizard.consent import required_scopes
+
+    auth.validate_topology()
+    if not profiles or len(set(profiles)) != len(profiles) or set(profiles) - set(APP_PROFILES):
+        raise ValueError("Select distinct administrator, publisher, query or workiq app profiles.")
+    sessions = {}
+
+    def deferred(profile, reason):
+        sessions[profile] = {"status": "deferred", "reason": reason}
+
+    if "administrator" in profiles:
+        client = os.environ.get("IQ_WORKIQ_PROVISIONING_CLIENT_ID", "").strip()
+        if not client:
+            deferred("administrator", "Register and preconsent the provisioning client first.")
+        else:
+            scopes = required_scopes(os.environ)
+            try:
+                graph = provision_workiq_auth._approved_admin_graph(
+                    _required("IQ_M365_TENANT_ID"), _required("IQ_M365_ADMIN_ACCOUNT").casefold(),
+                    client, scopes, read_only=True, interactive=interactive,
+                )
+            except browser_auth.ConsentRequiredError as error:
+                if not defer_consent:
+                    raise
+                deferred("administrator", str(error))
+            else:
+                profile = graph.request("GET", "/me?$select=id,userPrincipalName")
+                if str(profile.get("userPrincipalName", "")).casefold() != _required("IQ_M365_ADMIN_ACCOUNT").casefold():
+                    raise ValueError("The provisioning app session belongs to a different administrator.")
+                sessions["administrator"] = {"status": "ready", "scopes": sorted(scopes)}
+    for name, scopes in (("publisher", register_m365_app.FULL_DEMO_SCOPES), ("query", verify_m365.QUERY_SCOPES)):
+        if name not in profiles:
+            continue
+        if not m365_auth.APP_STATE_PATH.exists():
+            deferred(name, "The Track 2 app has not been registered and consented yet.")
+            continue
+        config = _m365_config(auth.TRACK2_CONFIG)
+        account = config["publisherUpn"] if name == "publisher" else m365_auth.query_account(config)
+        try:
+            token = (
+                m365_auth.publisher_token(config, scopes, interactive=interactive, existing_consent=True,
+                                          app_state=m365_auth.APP_STATE_PATH)
+                if name == "publisher" else m365_auth.query_token(config, scopes, interactive=interactive)
+            )
+        except browser_auth.ConsentRequiredError as error:
+            if not defer_consent:
+                raise
+            deferred(name, str(error))
+            continue
+        profile = m365_auth.user_profile(config["tenantId"], account, token, scopes)
+        if name == "query" and str(profile["id"]).casefold() != str(_uuid("IQ_WORKIQ_USER_OID")):
+            raise ValueError("The Track 2 app session differs from the pinned query user object ID.")
+        sessions[name] = {"status": "ready", "scopes": sorted(scopes)}
+    if "workiq" in profiles:
+        bindings = [os.environ.get(key, "").strip() for key in ("IQ_WORKIQ_APP_ID", "IQ_WORKIQ_CLIENT_ID")]
+        if not any(bindings):
+            deferred("workiq", "The native Work IQ apps and approved consent are not ready yet.")
+        elif not all(bindings):
+            raise ValueError("Native Work IQ app/client bindings are incomplete; reconcile them before authentication.")
+        else:
+            target = foundry_workiq.WorkIQTarget(
+                "", "", "", _required("IQ_M365_TENANT_ID"), _required("IQ_WORKIQ_ACCOUNT").casefold(),
+                _required("IQ_WORKIQ_USER_OID"), _required("IQ_WORKIQ_APP_ID"), _required("IQ_WORKIQ_CLIENT_ID"),
+            )
+            try:
+                foundry_workiq.acquire_assertion(target, interactive=interactive, silent_only=not interactive)
+            except browser_auth.ConsentRequiredError as error:
+                if not defer_consent:
+                    raise
+                deferred("workiq", str(error))
+            else:
+                sessions["workiq"] = {"status": "ready", "scopes": [f"api://{target.app_id}/access_as_user"]}
+    return {
+        "status": "ready" if all(row["status"] == "ready" for row in sessions.values()) else "partial",
+        "sessions": sessions, "cloudChanges": False,
+    }
+
+
+def _login_all(original_env):
+    auth.validate_topology()
+    if not auth.single_tenant():
+        raise ValueError("login all requires the reviewed single-tenant configuration.")
+    _required("IQ_MSAL_CACHE_DIR")
+    seen = set()
+    for profile in ("azure", "m365-admin", "m365-publisher", "fabric", "workiq-query"):
+        tenant_key, account_key, cache_key = LOGIN_PROFILES[profile]
+        if profile == "fabric" and not os.environ.get(account_key):
+            continue
+        principal = (_required(tenant_key).casefold(), _required(account_key).casefold(),
+                     str(_isolated_cache(cache_key)))
+        if principal not in seen:
+            _login(profile, original_env)
+            seen.add(principal)
+    print(json.dumps(_login_apps(defer_consent=True), indent=2))
+    print("Unavailable apps are authenticated after their reviewed registration/consent, not marked ready now.")
+    print("Subsequent app calls reuse their encrypted sessions; MFA, consent and policy expiry can still require sign-in.")
+    return 0
+
+
 def _setup_fabric(apply, original_env):
-    identity = auth.require_separate_identity()
+    identity = auth.require_fabric_identity()
     workspace = str(_uuid("FABRIC_WORKSPACE_ID"))
     lakehouse = str(_uuid(FABRIC_KEYS[0])) if os.environ.get(FABRIC_KEYS[0], "").strip() else None
     lakehouse_name = os.environ.get("FABRIC_LAKEHOUSE_NAME", "").strip() or run_track1.deploy_fabric.LAKEHOUSE_NAME
@@ -180,7 +314,23 @@ def _write_private_json(path, data):
 
 
 def _setup_model(stage, apply, original_env, *, existing_only=False):
-    subscription = _uuid("AZURE_OPENAI_SUBSCRIPTION")
+    if stage == "search-model":
+        if not auth.search_uses_fabric():
+            raise ValueError("search-model requires IQ_SEARCH_USE_FABRIC_IDENTITY=true.")
+        subscription = os.environ.get("IQ_KB_MODEL_SUBSCRIPTION", "").strip() or auth.search_subscription()
+        subscription = str(UUID(subscription))
+        target = models.Target(
+            subscription, _required("IQ_KB_MODEL_RESOURCE_GROUP"), _required("IQ_KB_MODEL_ACCOUNT"),
+            os.environ.get("IQ_SEARCH_LOCATION", "").strip() or "eastus",
+            models.DEFAULT_MODEL, models.DEFAULT_VERSION, models.DEFAULT_CAPACITY, track="foundryiq-planner",
+        )
+        if target.location != "eastus":
+            raise ValueError("The Search planning-model recipe supports eastus only.")
+        if _required("IQ_KB_MODEL_DEPLOYMENT") != target.model:
+            raise ValueError(f"The dedicated planning stage deploys {target.model}; set IQ_KB_MODEL_DEPLOYMENT accordingly.")
+        path, saved = None, {}
+    else:
+        subscription = _uuid("AZURE_OPENAI_SUBSCRIPTION")
     if stage == "track3-model":
         target = models.Target(
             str(subscription), _required("IQ_TRACK3_RESOURCE_GROUP"), _required("IQ_TRACK3_ACCOUNT"),
@@ -192,7 +342,7 @@ def _setup_model(stage, apply, original_env, *, existing_only=False):
         if path.exists() and json.loads(path.read_bytes()) != target.configuration():
             raise ValueError("Track 3's existing local target differs; no configuration will be overwritten.")
         saved = {}
-    else:
+    elif stage == "track4-model":
         target = replace(
             _dedicated_target(subscription), group=_required("AZURE_RESOURCE_GROUP"),
             account=_required("AZURE_AI_ACCOUNT_NAME"),
@@ -211,7 +361,8 @@ def _setup_model(stage, apply, original_env, *, existing_only=False):
             raise ValueError("Unset empty process overrides for the generated Foundry settings before applying.")
     models.validate_request(target.account, target.group, target.location, target.model, target.version, target.capacity)
     if apply:
-        identity = auth.require_separate_identity()
+        identity = auth.require_search_identity() if stage == "search-model" else auth.require_separate_identity()
+        target = replace(target, config_dir=identity.config_dir)
         if existing_only:
             identity.verify_cli(target.subscription)
             models.verify_account(target)
@@ -224,11 +375,12 @@ def _setup_model(stage, apply, original_env, *, existing_only=False):
             except FileExistsError:
                 if json.loads(path.read_bytes()) != target.configuration():
                     raise ValueError("Track 3's local target changed during setup; inspect the file before retrying.") from None
-        else:
+        elif saved:
             env_config.save_confirmed_defaults(saved, original_env)
     return {
         "target": target.configuration(), "location": target.location, "modelVersion": target.version,
         "sku": models.SKU, "capacity": target.capacity,
+        "raiPolicyName": target.rai_policy,
     }
 
 
@@ -254,11 +406,24 @@ def _confirm_setup(stage, tenant_key, explicit):
 
 def _setup(args, original_env):
     stage = args.stage
-    tenant_key = "IQ_M365_TENANT_ID" if stage in (*M365_STAGES, *WORKIQ_STAGES) else "IQ_AZURE_TENANT_ID"
+    tenant_key = ("IQ_M365_TENANT_ID" if stage in (*M365_STAGES, *WORKIQ_STAGES)
+                  else "IQ_FABRIC_TENANT_ID" if stage == "fabric" and os.environ.get("IQ_FABRIC_TENANT_ID")
+                  else "IQ_FABRIC_TENANT_ID" if stage in ("search-model", "search", "knowledge") and auth.search_uses_fabric()
+                  else "IQ_AZURE_TENANT_ID")
     tenant = _confirm_setup(stage, tenant_key, args.confirm_tenant) if args.apply else None
-    if stage == "fabric":
+    if stage == "fabric-capacity":
+        target = provision_fabric_capacity.Target.from_environment()
+        if args.apply:
+            result = provision_fabric_capacity.provision(target, auth.require_fabric_identity(), original_env)
+        elif args.check_existing:
+            result = provision_fabric_capacity.provision(
+                target, auth.require_fabric_identity(), original_env, check_only=True,
+            )
+        else:
+            result = target.plan()
+    elif stage == "fabric":
         result = _setup_fabric(args.apply, original_env)
-    elif stage in ("track3-model", "track4-model"):
+    elif stage in ("track3-model", "track4-model", "search-model"):
         result = _setup_model(stage, args.apply, original_env)
     else:
         env = dict(original_env)
@@ -277,8 +442,8 @@ def _setup(args, original_env):
                     "--azure-config-dir", str(_isolated_cache("IQ_M365_ADMIN_AZURE_CONFIG_DIR")),
                 ]
             elif stage == "m365-targets":
-                if not args.with_restricted_user:
-                    parameters += ["--publisher-only"]
+                if args.existing_team_id:
+                    parameters += ["--existing-team-id", args.existing_team_id]
             else:
                 check_demo._check_track2()
             if args.interactive:
@@ -316,6 +481,8 @@ def _setup(args, original_env):
             if args.assign_billing_policy is not None:
                 parameters += ["--assign-billing-policy", args.assign_billing_policy,
                                "--billing-group", args.billing_group]
+        elif stage == "track4-agent":
+            module, parameters = "provision_track4_agent", []
         else:
             target = search.Target.from_environment()
             search.require_dedicated_group(target.model_group)
@@ -341,7 +508,7 @@ def _prepare_m365(interactive):
     if config is not None:
         publish_m365._validate_config(config, items)
         if not verify_m365.receipt_failures(items, state["items"]):
-            publish_m365._validate_state_context(config, state, allow_legacy=True)
+            publish_m365._validate_state_context(config, state)
             return {"status": "reused"}, None
         publish_m365._validate_state_context(config, state)
         if any(
@@ -355,14 +522,14 @@ def _prepare_m365(interactive):
     check_demo._check_track2()
     scopes = publish_m365.REQUIRED_SCOPES | verify_m365.READ_SCOPES
     if config is None:
-        target = provision_m365._validate_config(_m365_config(auth.TRACK2_CONFIG), publisher_only=True)
-        scopes |= provision_m365.REQUIRED_SCOPES - {"User.ReadBasic.All"}
+        target = provision_m365._validate_config(_m365_config(auth.TRACK2_CONFIG))
+        scopes |= provision_m365.REQUIRED_SCOPES
     else:
         target = config
     token = m365_auth.publisher_token(target, scopes, interactive=interactive, existing_consent=True)
     profile = m365_auth.publisher_profile(target, token, scopes)
     if config is None:
-        config = provision_m365._provision_with_lock(target, token, publisher_only=True)
+        config = provision_m365._provision_with_lock(target, token)
         publish_m365._validate_config(config, items)
         try:
             _write_private_json(path, config)
@@ -381,16 +548,25 @@ def _prepare_track(name, args, original_env):
         if not all(os.environ.get(key, "").strip() for key in FABRIC_KEYS):
             _setup_fabric(True, original_env)
             return {"status": "applied"}, None
-    elif (name == "track3" and not (ROOT / models.CONFIG_PATH).is_file()) or (
-        name == "track4" and not os.environ.get("AZURE_OPENAI_MODEL", "").strip()
-    ):
+    elif name == "track4":
+        from tools import provision_track4_agent
+
+        details = provision_track4_agent.prepare(auth.require_separate_identity(), original_env)
+        return {"status": "applied", **details}, None
+    elif name == "track3" and not (ROOT / models.CONFIG_PATH).is_file():
         _setup_model(f"{name}-model", True, original_env, existing_only=True)
     return {"status": "reused"}, None
 
 
 def _live_stage(module, args, original_env):
+    show_signin = (
+        module in {"verify_m365", "run_track4_demo"}
+        and (original_env.get(browser_auth.WIZARD_USER_SIGNIN) == "1" or "--interactive" in args)
+        and sys.stdin.isatty()
+    )
+    streams = {"stdout": subprocess.PIPE} if show_signin else {"capture_output": True}
     process = subprocess.run(
-        _command(module, args), cwd=ROOT, env=original_env, capture_output=True, text=True, check=False,
+        _command(module, args), cwd=ROOT, env=original_env, text=True, check=False, **streams,
     )
     try:
         result = json.loads(process.stdout)
@@ -398,10 +574,15 @@ def _live_stage(module, args, original_env):
         result = None
     if not isinstance(result, dict):
         return {"status": "blocked" if process.returncode else "failed", "exitCode": process.returncode,
-                "error": process.stderr.strip() or "Runner returned no JSON result."}
+                "error": (process.stderr or "").strip() or "Runner returned no JSON result; inspect the terminal."}
     status = result.get("status")
-    if module == "verify_m365":
-        passed = result.get("publicationVerified") is True and result.get("graphSearchSmokePassed") is True
+    if module == "verify_m365" and status != "blocked":
+        passed = (
+            result.get("publicationVerified") is True and result.get("graphSearchSmokePassed") is True
+            and result.get("verificationPassed") is True
+            and isinstance(result.get("teamsMicrosoftSearch"), dict)
+            and result["teamsMicrosoftSearch"].get("status") == "succeeded"
+        )
         status = "succeeded" if passed else "incomplete"
     if not isinstance(status, str) or status not in {"succeeded", "ready", "blocked", "incomplete", "failed"}:
         status = "failed"
@@ -411,8 +592,10 @@ def _live_stage(module, args, original_env):
 
 
 def _verify(args, original_env, *, prepare=False, billing_token=None):
-    if prepare and _uuid("IQ_AZURE_TENANT_ID") == _uuid("IQ_M365_TENANT_ID"):
-        raise ValueError("Post-login setup requires different Azure and Microsoft 365 tenants.")
+    original_env = sql_runtime.environment(original_env)
+    if prepare:
+        _uuid("IQ_AZURE_TENANT_ID")
+        _uuid("IQ_M365_TENANT_ID")
     now = datetime.now(timezone.utc)
     directory = args.output_dir.resolve() / now.strftime("%Y%m%dT%H%M%S%fZ")
     directory.mkdir(mode=0o700, parents=True, exist_ok=False)
@@ -426,11 +609,13 @@ def _verify(args, original_env, *, prepare=False, billing_token=None):
         config = args.track3_config.expanduser().resolve() if args.track3_config else ROOT / models.CONFIG_PATH
         stages["track3"][1].extend(["--provisioned-config", str(config)])
     native_workiq = args.include_native_workiq
+    if args.interactive and native_workiq:
+        stages["track4"][1].append("--interactive")
     billing_report = None
     summary, preparation = {}, {}
     for name, (module, parameters) in stages.items():
         stage_env = {key: value for key, value in original_env.items()
-                     if name == "track2" or key != "GRAPH_ACCESS_TOKEN"}
+                     if name == "track2" or key not in {"GRAPH_ACCESS_TOKEN", "GRAPH_M365_QUERY_ACCESS_TOKEN"}}
         if name == "track4" and prepare and args.apply_workiq_billing:
             print("Applying reviewed Work IQ billing...", file=sys.stderr, flush=True)
             billing_env = dict(stage_env)
@@ -458,14 +643,14 @@ def _verify(args, original_env, *, prepare=False, billing_token=None):
             else:
                 if token:
                     stage_env = dict(stage_env, GRAPH_ACCESS_TOKEN=token)
-                    parameters[:] = ["--wait-for-index"]
-            if name == "track4" and summary["track1"]["status"] == "succeeded":
-                parameters.extend(["--prepare-knowledge", "--confirm-tenant", str(_uuid("IQ_AZURE_TENANT_ID"))])
+                    parameters.append("--wait-for-index")
         print(f"Verifying {name}...", file=sys.stderr, flush=True)
         try:
             if name == "track2":
                 _m365_config(provision_m365.PUBLISH_CONFIG_PATH)
             result = _live_stage(module, parameters, stage_env)
+            if name == "track4" and result.get("acceptanceEligible") is False:
+                result = result | {"status": "blocked", "error": "Legacy direct Track 4 diagnostics are not whole-demo acceptance."}
         except (OSError, ValueError) as error:
             result = {"status": "blocked", "error": str(error)}
         report = directory / f"{name}.json"
@@ -507,20 +692,22 @@ def main(argv=None):
     actions.add_parser("check", help="Validate the local package without service calls.")
     login = actions.add_parser(
         "login", help="Sign in to the configured demo tenant with a dedicated Azure CLI cache.",
-        description="Sign in with the .env settings. M365 uses dedicated default caches if unset.",
+        description="Sign in with the .env settings. For a first separate Fabric login, use tools.demo_environment login-fabric.",
     )
-    login.add_argument("profile", choices=LOGIN_PROFILES)
+    login.add_argument("profile", choices=(*LOGIN_PROFILES, "all", "apps"))
+    login.add_argument("--app", choices=APP_PROFILES, action="append",
+                       help="With login apps, prepare only the selected app session(s).")
+    login.add_argument("--silent", action="store_true",
+                       help="With login apps, verify cached app sessions without opening any browser.")
     setup = actions.add_parser("setup", help="Plan or apply one explicitly selected setup stage.")
     setup.add_argument("stage", choices=STAGES, type=_setup_stage)
     setup.add_argument("--apply", action="store_true", help="Apply the selected stage after tenant confirmation.")
     setup.add_argument("--confirm-tenant", help="Exact tenant UUID for unattended apply; otherwise confirm in the terminal.")
     setup.add_argument("--interactive", action="store_true", help="Use MSAL in m365-targets or m365-publish.")
-    setup.add_argument(
-        "--with-restricted-user", action="store_true",
-        help="For m365-targets only: use the two-account configuration and an approved GRAPH_ACCESS_TOKEN.",
-    )
+    setup.add_argument("--existing-team-id", help="Reviewed existing Team UUID (m365-targets only).")
     setup.add_argument("--ack-preview-and-billing", action="store_true", help="Acknowledge risks for workiq-billing or workiq-auth.")
-    setup.add_argument("--check-existing", action="store_true", help="Read Work IQ readiness without changes (workiq-auth only).")
+    setup.add_argument("--check-existing", action="store_true",
+                       help="Read existing Work IQ readiness or Azure F2 availability without changes.")
     setup.add_argument("--enable-workiq", action="store_true", help="Opt in to activation after verified billing (workiq-auth apply only).")
     setup.add_argument("--assign-billing-policy", metavar="POLICY_ID", help="Approved existing Work IQ policy (workiq-auth apply only).")
     setup.add_argument("--billing-group", metavar="GROUP_ID", help="Approved existing security group with only the query user.")
@@ -530,6 +717,10 @@ def main(argv=None):
     setup.add_argument("--usage-location", help="Approved two-letter usage location (workiq-user apply only).")
     provision_workiq_billing.add_discovery_args(setup)
     verify = actions.add_parser("verify", help="Verify the configured services; never provision or publish.")
+    verify.add_argument(
+        "--interactive", action="store_true",
+        help="Allow one preapproved publisher/Work IQ account-selection or MFA recovery; never grant consent.",
+    )
     verify.add_argument(
         "--m365-sso", "--m365-interactive", dest="m365_interactive", action="store_true",
         help="Use the publisher's existing browser session instead of GRAPH_ACCESS_TOKEN; no consent prompt.",
@@ -546,6 +737,10 @@ def main(argv=None):
     run = actions.add_parser("run", help="Prepare and verify all tracks after sign-in, using existing approvals only.")
     run.add_argument("--apply", action="store_true", required=True, help="Apply to the reviewed targets in .env and the local Track 2 config without confirmation prompts.")
     run.add_argument(
+        "--interactive", action="store_true",
+        help="Allow one preapproved publisher/Work IQ account-selection or MFA recovery; never grant consent.",
+    )
+    run.add_argument(
         "--m365-sso", "--m365-interactive", dest="m365_interactive", action="store_true",
         help="Use the publisher's existing browser session instead of GRAPH_ACCESS_TOKEN; no consent prompt.",
     )
@@ -556,6 +751,10 @@ def main(argv=None):
     run.add_argument("--output-dir", type=Path, default=ROOT / "outputs/verification")
     run.set_defaults(include_native_workiq=True, shared_foundry=False, track3_config=None)
     args = parser.parse_args(argv)
+    if args.action == "login" and (args.app or args.silent) and args.profile != "apps":
+        login.error("--app and --silent require login apps.")
+    if args.action in ("verify", "run") and args.interactive:
+        args.m365_interactive = True
     if args.action == "setup":
         provision_workiq_billing.validate_discovery_args(setup, args)
         if args.confirm_tenant is not None and not args.apply:
@@ -564,12 +763,13 @@ def main(argv=None):
             setup.error("Non-interactive --apply requires --confirm-tenant with the exact tenant UUID.")
         if args.interactive and args.stage not in ("m365-targets", "m365-publish"):
             setup.error("--interactive is only for m365-targets and m365-publish.")
-        if args.with_restricted_user and (args.stage != "m365-targets" or args.interactive):
-            setup.error("--with-restricted-user is only for m365-targets without --interactive.")
+        if args.existing_team_id and args.stage != "m365-targets":
+            setup.error("--existing-team-id is only for m365-targets.")
         if args.ack_preview_and_billing and not (args.stage == "workiq-auth" or (args.stage == "workiq-billing" and args.apply)):
             setup.error("--ack-preview-and-billing is only for workiq-auth or workiq-billing --apply.")
-        if args.check_existing and (args.stage != "workiq-auth" or args.apply or args.ack_preview_and_billing):
-            setup.error("--check-existing is only for read-only workiq-auth.")
+        if args.check_existing and (args.stage not in ("workiq-auth", "fabric-capacity") or args.apply
+                                    or args.ack_preview_and_billing):
+            setup.error("--check-existing is only for read-only workiq-auth or fabric-capacity.")
         if (args.assign_billing_policy is None) != (args.billing_group is None):
             setup.error("--assign-billing-policy and --billing-group must be provided together.")
         if (args.enable_workiq or args.assign_billing_policy is not None) and not (
@@ -604,8 +804,13 @@ def main(argv=None):
         if workiq_token is not None and args.action == "setup" and args.stage in WORKIQ_STAGES:
             original_env[provision_workiq_auth.ADMIN_TOKEN] = workiq_token
         env_config.load_env()
+        auth.validate_topology()
         if args.action == "login":
-            return _login(args.profile, original_env)
+            if args.profile == "apps":
+                result = _login_apps(tuple(args.app) if args.app else APP_PROFILES, interactive=not args.silent)
+                print(json.dumps(result, indent=2))
+                return 0 if result["status"] == "ready" else 2
+            return _login_all(original_env) if args.profile == "all" else _login(args.profile, original_env)
         if args.action == "setup":
             return _setup(args, original_env)
         billing_token = None

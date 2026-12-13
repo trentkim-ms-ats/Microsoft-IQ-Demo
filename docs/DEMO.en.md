@@ -8,8 +8,8 @@ Start with the [repository README](../README.en.md) for all-track configuration,
 
 1. Complete [environment setup](SETUP.en.md) and [verification](VALIDATION.en.md).
 2. Verify all 14 Track1 CSVs are loaded into the demo Lakehouse and Q1-Q5 queries execute through its SQL endpoint.
-3. Prepare the licensed publisher, register the Entra app, and obtain consent for that publisher only. Review the Track2 provision and publish plans before running their explicitly confirmed apply commands. Prepare a separate restricted account only for the optional two-account checks; see [Track2](../track2/README.en.md).
-4. After indexing, run `python3 -m tools.verify_m365 --interactive` to check publication and Q1–Q5. Verify restricted-user access only if running the two-account checks. For Track 4, separately configure the native Work IQ source and authenticate the intended Microsoft 365 user.
+3. Prepare the licensed publisher, register the Entra app and approve publisher consent. Review target/publication plans before applying. Prepare configured AdilE consent/sample sharing through the [Track 2 wizard](../track2/README.en.md#3-verify-publication-and-search); no additional test account.
+4. After indexing, run `python3 -m tools.verify_m365 --interactive` for publication and Q1–Q5 search. Access-control features and denial/security-trimming checks are not part of this demo. Track 4 separately configures native Work IQ and authenticates the same demo user.
 5. Configure Foundry Web Search and model access, and prepare the [dedicated Ontology and Work IQ knowledge bases](../track4/README.en.md#configure-the-sources). Review Work IQ Preview governance, billing, and possible action capabilities before enabling it. Do not place internal record values in public search queries.
 
 For a coherent story, use Q1 throughout: compare campaign payment approval metrics, inspect the direct GraphModel query and rows, open the Work IQ source links, then review Track 4's Ontology references, public payment context, and combined answer. Graph rows are bounded relationship examples, not aggregate metrics; Ontology activity alone does not prove GQL execution. The other scenarios each have their own metric caveats in [Track 1](../track1/README.en.md#metric-definitions-and-caveats).
@@ -52,6 +52,8 @@ python3 -m tools.run_track4_demo
 
 `--preflight-only` checks metadata for an existing deployment, both dedicated knowledge bases, and the Fabric target; `ready` does not prove user sign-in, retrieval, SQL/GQL execution, Web Search, or inference. After Work IQ Preview approval, scenario execution signs in the M365 user separately and requests synthesis only when all five evidence classes pass. Use `--scenario Q1` to run just one scenario.
 
+Final output uses the [strengthened response contract](../track4/contracts.en.md): verified SQL rows and attributed verbatim excerpts rather than free-form narrative. Every selected row value and quotation is checked; arbitrary calculations and causal conclusions are not rendered. Review original sources for excerpt truth and relevance. Use the [full setup runner](SETUP.en.md#scripted-new-account-setup) for new-account preparation.
+
 Track 4 writes `demo.json` and `demo.md` under `outputs/track4/<UTC-run-id>/` and exits nonzero for `blocked` or `incomplete`. Inference retries HTTP 429/503 at most twice, with a 30-second per-wait ceiling (120 seconds for HTTP 429 in provisioned mode). Provisioned mode also retries selected inference authorization errors during its initial access check, allowing up to 90 seconds of waits for RBAC propagation. Other setup errors must be resolved before rerunning. Present only evidence retrieved and reviewed in the current run.
 
 ### Run Track 3, then Track 4
@@ -75,3 +77,5 @@ Stop on an unexpected identity, access-control exposure, unsupported API/source,
 ## After the session
 
 Remove only the demo content and permissions that were created for this event, following retention rules. Revoke test tokens and shut down unused Foundry/Fabric resources.
+
+Run `python3 -m tools.demo_environment inventory` for a local-state cleanup checklist. It neither verifies ownership nor deletes resources.

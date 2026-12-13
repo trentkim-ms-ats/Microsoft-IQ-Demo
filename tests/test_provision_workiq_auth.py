@@ -1,7 +1,12 @@
+import base64
 import contextlib
 import copy
 import io
 import json
+import sys
+import tempfile
+import time
+import types
 import unittest
 import urllib.parse
 from dataclasses import replace
@@ -144,6 +149,47 @@ class ProvisionWorkIQTests(unittest.TestCase):
         with self.assertRaisesRegex(workiq.ProvisionError, "explicitly pass"):
             self.provision()
 
+    def test_existing_billing_review_is_rechecked_before_activation_or_app_writes(self):
+        billing = workiq.workiq_billing
+        review = {"tenant": TENANT, "queryUserId": USER, "policyId": uid(90), "policy": {"periodLimit": "unlimited"}}
+        settings = {billing.MODE: "existing-effective", billing.POLICY: uid(90),
+                    billing.REVIEW: billing.review_digest(review)}
+        with patch.dict("os.environ", settings), \
+                patch.object(billing, "effective_policy_review", return_value=review | {"tenant": AZURE}):
+            with self.assertRaisesRegex(billing.BillingError, "changed"):
+                self.provision()
+        self.assertFalse(self.graph.writes)
+        with patch.dict("os.environ", settings), \
+                patch.object(billing, "effective_policy_review", return_value=review) as inspect:
+            result = self.provision()
+        inspect.assert_called_once_with(self.graph, TENANT, USER)
+        self.assertEqual(result["userObjectId"], USER)
+        self.verify_billing.assert_not_called()
+        self.assertFalse(any("costManagement" in path or "/groups" in path for _, path, _ in self.graph.writes))
+        self.graph.writes.clear()
+        with patch.dict("os.environ", settings), self.assertRaisesRegex(billing.BillingError, "cannot assign"):
+            self.provision(replace(self.approval, billing_policy=uid(90), billing_group=uid(91)))
+        self.assertFalse(self.graph.writes)
+
+    def test_single_tenant_auth_allows_shared_operator_but_not_query_identity(self):
+        self.config = replace(
+            self.config, azure_tenant=TENANT, azure_account=self.config.admin_upn,
+            track2_upn=self.config.admin_upn, issuer=f"https://login.microsoftonline.com/{TENANT}/v2.0",
+        )
+        result = self.provision()
+        credential = next(iter(self.graph.credentials.values()))[0]
+        self.assertEqual(credential["issuer"], f"https://login.microsoftonline.com/{TENANT}/v2.0")
+        self.assertEqual(credential["subject"], SUBJECT)
+        self.assertEqual(result["userObjectId"], USER)
+        self.graph.writes.clear()
+        with self.assertRaisesRegex(workiq.ProvisionError, "separate non-admin"):
+            replace(self.config, workiq_upn=self.config.admin_upn).validate()
+        self.assertFalse(self.graph.writes)
+        self.graph.user_membership = [{"@odata.type": "#microsoft.graph.directoryRole", "id": ADMIN}]
+        with self.assertRaisesRegex(workiq.ProvisionError, "directory role"):
+            self.provision(api_object_id=result["apiObjectId"], client_object_id=result["clientObjectId"])
+        self.assertFalse(self.graph.writes)
+
     def test_admin_and_user_grants_require_separate_approval_and_are_reused(self):
         result = self.provision()
         ids = {"api_object_id": result["apiObjectId"], "client_object_id": result["clientObjectId"]}
@@ -253,6 +299,10 @@ class ProvisionWorkIQTests(unittest.TestCase):
         self.assertFalse(self.graph.writes)
 
     def test_audit_rechecks_pinned_app_consents_and_federation_without_modifying_them(self):
+        self.config = replace(
+            self.config, azure_tenant=TENANT,
+            issuer=f"https://login.microsoftonline.com/{TENANT}/v2.0",
+        )
         result = self.provision(replace(self.approval, grant_admin=True, confirm_admin_tenant=TENANT,
                                         grant_user=True, confirm_user=self.config.workiq_upn))
         self.graph.writes.clear()
@@ -260,7 +310,7 @@ class ProvisionWorkIQTests(unittest.TestCase):
             patch.dict("os.environ", result["env"] | {"IQ_SEARCH_PRINCIPAL_ID": SUBJECT}),
             patch.object(workiq.workiq_billing, "inventory", return_value={"count": 1, "enabled": 1}),
         ):
-            settings = dict(tenant=TENANT, azure_tenant=AZURE, admin_upn=self.config.admin_upn,
+            settings = dict(tenant=TENANT, azure_tenant=TENANT, admin_upn=self.config.admin_upn,
                             query_upn=self.config.workiq_upn, api_object_id=result["apiObjectId"],
                             client_object_id=result["clientObjectId"])
             self.assertEqual(workiq.audit(self.graph, **settings)["status"], "ready")
@@ -269,16 +319,44 @@ class ProvisionWorkIQTests(unittest.TestCase):
         self.assertEqual(consent, {"status": "missing", "apiConsent": "verified", "clientConsent": "missing"})
         self.assertFalse(self.graph.writes)
 
+    def test_audit_does_not_accept_matching_metadata_as_cross_tenant_federation_success(self):
+        result = self.provision(replace(self.approval, grant_admin=True, confirm_admin_tenant=TENANT,
+                                        grant_user=True, confirm_user=self.config.workiq_upn))
+        self.graph.writes.clear()
+        with (
+            patch.dict("os.environ", result["env"] | {"IQ_SEARCH_PRINCIPAL_ID": SUBJECT}),
+            patch.object(workiq.workiq_billing, "inventory", return_value={"count": 1, "enabled": 1}),
+        ):
+            audit = workiq.audit(
+                self.graph, tenant=TENANT, azure_tenant=AZURE, admin_upn=self.config.admin_upn,
+                query_upn=self.config.workiq_upn, api_object_id=result["apiObjectId"],
+                client_object_id=result["clientObjectId"],
+            )
+        self.assertEqual(audit["status"], "blocked")
+        self.assertEqual(audit["checks"]["appsAndConsent"]["status"], "ready")
+        self.assertEqual(audit["checks"]["federationTopology"]["status"], "blocked")
+        self.assertIn("AADSTS700236", audit["checks"]["federationTopology"]["error"])
+        self.assertFalse(self.graph.writes)
+
     def test_azure_profile_validates_selected_tenant_and_account(self):
         self.azure_profile.stop()
         profile = '{"subscriptions":[{"isDefault":true,"tenantId":"' + AZURE + '",' \
                   '"state":"Enabled","user":{"type":"user","name":"azure@azure.example"}}]}'
-        with patch.object(Path, "read_text", return_value=profile):
-            workiq.verify_azure_profile(self.config)
-            with self.assertRaisesRegex(workiq.ProvisionError, "profile tenant"):
-                workiq.verify_azure_profile(replace(self.config, azure_account="wrong@azure.example"))
-            with self.assertRaisesRegex(workiq.ProvisionError, "profile tenant"):
-                workiq.verify_azure_profile(replace(self.config, azure_tenant=TENANT))
+        with tempfile.TemporaryDirectory() as directory:
+            config = replace(self.config, azure_demo_config_dir=directory)
+            path = Path(directory) / "azureProfile.json"
+            for encoding in ("utf-8", "utf-8-sig"):
+                with self.subTest(encoding=encoding):
+                    path.write_text(profile, encoding=encoding)
+                    before = path.read_bytes()
+                    with patch.object(workiq.auth, "cli_json") as command:
+                        workiq.verify_azure_profile(config)
+                        with self.assertRaisesRegex(workiq.ProvisionError, "profile tenant"):
+                            workiq.verify_azure_profile(replace(config, azure_account="wrong@azure.example"))
+                        with self.assertRaisesRegex(workiq.ProvisionError, "profile tenant"):
+                            workiq.verify_azure_profile(replace(config, azure_tenant=TENANT))
+                    command.assert_not_called()
+                    self.assertEqual(path.read_bytes(), before)
 
     def test_cli_default_plan_is_offline_and_never_authenticates(self):
         args = [
@@ -288,6 +366,12 @@ class ProvisionWorkIQTests(unittest.TestCase):
             "--subject", SUBJECT, "--azure-config-dir", self.config.azure_config_dir,
             "--azure-demo-config-dir", self.config.azure_demo_config_dir,
         ]
+        with patch.object(workiq.env_config, "load_env"), patch.object(workiq, "interactive_graph") as sign_in, \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(workiq.main(args), 2)
+            sign_in.assert_not_called()
+        args[args.index("--azure-tenant") + 1] = TENANT
+        args[args.index("--issuer") + 1] = f"https://login.microsoftonline.com/{TENANT}/v2.0"
         with patch.object(workiq.env_config, "load_env"), patch.object(workiq, "interactive_graph") as sign_in, \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(workiq.main(args), 0)
@@ -399,8 +483,18 @@ class ProvisionWorkIQTests(unittest.TestCase):
             service["identity"]["tenantId"] = TENANT
             with self.assertRaisesRegex(workiq.ProvisionError, "Search ARM identity"):
                 self.provision()
+            service["identity"]["tenantId"] = AZURE
+            with self.assertRaisesRegex(workiq.ProvisionError, "AADSTS700236"):
+                self.provision()
+            self.assertEqual(identity.token.call_count, 3)
             self.assertFalse(self.graph.writes)
-            self.assertEqual(identity.token.call_count, 2)
+            self.config = replace(
+                self.config, azure_tenant=TENANT,
+                issuer=f"https://login.microsoftonline.com/{TENANT}/v2.0",
+            )
+            service["identity"]["tenantId"] = TENANT
+            self.assertEqual(self.provision()["userObjectId"], USER)
+            self.assertEqual(identity.token.call_count, 4)
             identity.token.assert_called_with(scope=f"{workiq.provision_foundry_iq.ARM}/.default",
                                               subscription=target.subscription)
         self.assertNotIn("AZURE_CONFIG_DIR", workiq.os.environ)
@@ -424,9 +518,40 @@ class ProvisionWorkIQTests(unittest.TestCase):
         with patch.object(workiq.env_config, "load_env", side_effect=load), \
                 patch.object(workiq, "Config", wraps=workiq.Config) as factory, \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(workiq.main(["--admin-upn", "explicit@m365.example"]), 0)
+            self.assertEqual(workiq.main(["--admin-upn", "explicit@m365.example"]), 2)
         self.assertEqual(factory.call_args.args[2], "explicit@m365.example")
         self.assertEqual(json.loads(out.getvalue())["tenant"], TENANT)
+
+    def test_split_plan_preserves_pinned_targets_but_blocks_cross_tenant_federation(self):
+        settings = {
+            "IQ_M365_TENANT_ID": TENANT, "IQ_AZURE_TENANT_ID": AZURE,
+            "IQ_AZURE_ACCOUNT": "azure@example.test", "IQ_M365_ACCOUNT": self.config.track2_upn,
+            "IQ_WORKIQ_ADMIN_ACCOUNT": self.config.admin_upn, "IQ_WORKIQ_ACCOUNT": self.config.workiq_upn,
+            "IQ_SEARCH_PRINCIPAL_ID": SUBJECT, "IQ_WORKIQ_AZURE_CONFIG_DIR": self.config.azure_config_dir,
+            "AZURE_CONFIG_DIR": "/private/answer-cache", "IQ_SEARCH_USE_FABRIC_IDENTITY": "true",
+        }
+        search = workiq.auth.AzureDemoIdentity(uid(90), "fabric@example.test", "/private/fabric-cache")
+        output = io.StringIO()
+        with (
+            patch.dict(workiq.os.environ, settings),
+            patch.object(workiq.env_config, "load_env"),
+            patch.object(workiq.auth, "require_search_identity", return_value=search),
+            patch.object(workiq, "Config", wraps=workiq.Config) as factory,
+            contextlib.redirect_stdout(output),
+        ):
+            self.assertEqual(workiq.main([]), 2)
+        args = factory.call_args.args
+        self.assertEqual(args[:3], (TENANT, search.tenant, self.config.admin_upn))
+        self.assertEqual(args[4], search.account)
+        self.assertEqual(args[5], f"https://login.microsoftonline.com/{search.tenant}/v2.0")
+        self.assertEqual(args[7:9], (self.config.azure_config_dir, search.config_dir))
+        result = json.loads(output.getvalue())
+        self.assertEqual(result["tenant"], TENANT)
+        self.assertEqual(result["status"], "blocked")
+        self.assertIn("AADSTS700236", result["blockers"][0])
+        with patch.dict(workiq.os.environ, {"IQ_FABRIC_AZURE_CONFIG_DIR": self.config.azure_config_dir}):
+            with self.assertRaisesRegex(workiq.ProvisionError, "dedicated M365"):
+                workiq._admin_cli_env(self.config.azure_config_dir)
 
     def test_apply_search_mismatch_precedes_interactive_graph_login(self):
         args = [
@@ -447,6 +572,267 @@ class ProvisionWorkIQTests(unittest.TestCase):
             self.assertEqual(workiq.main(args), 1)
             sign_in.assert_not_called()
             state.save.assert_not_called()
+
+
+class AdministratorBrowserSignInTests(unittest.TestCase):
+    def setUp(self):
+        self.stack = contextlib.ExitStack()
+        self.addCleanup(self.stack.close)
+        self.stack.enter_context(patch.dict(workiq.os.environ, {workiq.WIZARD_ADMIN_SIGNIN: ""}))
+        self.app = Mock()
+        msal = types.ModuleType("msal")
+        msal.PublicClientApplication = Mock(return_value=self.app)
+        exceptions = types.ModuleType("msal.exceptions")
+        exceptions.MsalError = type("MsalError", (Exception,), {})
+        oauth = types.ModuleType("msal.oauth2cli.oauth2")
+        self.timeout = type("BrowserInteractionTimeoutError", (Exception,), {})
+        oauth.BrowserInteractionTimeoutError = self.timeout
+        self.stack.enter_context(patch.dict(sys.modules, {
+            "msal": msal, "msal.exceptions": exceptions, "msal.oauth2cli.oauth2": oauth,
+        }))
+        self.factory = msal.PublicClientApplication
+        self.graph = FakeGraph()
+        self.scopes = {"User.Read", "Directory.Read.All", "CopilotCostManagement-Policy.Read.All",
+                       "CopilotCostManagement-UserData.Read.All"}
+        self.graph.scopes = frozenset(self.scopes)
+        self.real_graph_from_token = workiq._graph_from_token
+        self.token_graph = self.stack.enter_context(patch.object(workiq, "_graph_from_token", return_value=self.graph))
+        self.tty = self.stack.enter_context(patch.object(workiq.sys.stdin, "isatty", return_value=True))
+        self.stderr = self.stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+        self.success = {"access_token": "in-memory-token", "id_token_claims": {"tid": TENANT}}
+        self.missing_session = {"error": "login_required", "error_codes": [50058]}
+
+    def authenticate(self):
+        return workiq._approved_admin_graph(TENANT, "admin@m365.example", uid(80), self.scopes, read_only=True)
+
+    def test_existing_sso_remains_silent_and_read_only(self):
+        self.app.acquire_token_interactive.return_value = self.success
+        with patch("builtins.input") as prompt:
+            self.assertIs(self.authenticate(), self.graph)
+        prompt.assert_not_called()
+        self.assertEqual(self.app.acquire_token_interactive.call_count, 1)
+        self.assertEqual(self.app.acquire_token_interactive.call_args.kwargs["prompt"], "none")
+        self.token_graph.assert_called_once_with(
+            "in-memory-token", TENANT, read_only=True, expected_client_id=uid(80),
+        )
+        self.assertFalse(self.graph.writes)
+
+    def test_silent_only_cached_admin_session_never_opens_browser_even_in_wizard(self):
+        self.app.get_accounts.return_value = [{"username": "admin@m365.example"}]
+        with patch.dict(workiq.os.environ, {
+            "IQ_MSAL_CACHE_DIR": "/unused-test-cache", workiq.WIZARD_ADMIN_SIGNIN: "1",
+        }), patch.object(workiq.auth_session, "public_client", return_value=self.app), \
+                patch("builtins.input") as prompt:
+            self.app.acquire_token_silent_with_error.return_value = self.success
+            self.assertIs(workiq._approved_admin_graph(
+                TENANT, "admin@m365.example", uid(80), self.scopes, read_only=True, interactive=False,
+            ), self.graph)
+            self.app.acquire_token_silent_with_error.return_value = None
+            with self.assertRaisesRegex(workiq.ProvisionError, "no browser was opened"):
+                workiq._approved_admin_graph(
+                    TENANT, "admin@m365.example", uid(80), self.scopes, read_only=True, interactive=False,
+                )
+        prompt.assert_not_called()
+        self.app.acquire_token_interactive.assert_not_called()
+        self.token_graph.assert_called_once()
+        self.assertFalse(self.graph.writes)
+
+    def test_cached_access_token_without_id_claims_keeps_token_and_graph_identity_checks(self):
+        claims = {
+            "tid": TENANT, "aud": "https://graph.microsoft.com", "azp": uid(80),
+            "scp": " ".join(sorted(self.scopes)), "exp": time.time() + 3600,
+        }
+        self.app.get_accounts.return_value = [{"username": "admin@m365.example"}]
+        self.token_graph.side_effect = self.real_graph_from_token
+
+        def graph_client(token, *, read_only, scopes):
+            self.assertTrue(read_only)
+            self.graph.scopes = frozenset(scopes)
+            return self.graph
+
+        cases = (
+            ({}, None, TENANT, "admin@m365.example", None),
+            ({"azp": None, "appid": uid(80)}, None, TENANT, "admin@m365.example", None),
+            ({"tid": AZURE}, None, TENANT, "admin@m365.example", "selected M365 tenant"),
+            ({"tid": AZURE}, {"tid": TENANT}, TENANT, "admin@m365.example", "selected M365 tenant"),
+            ({"aud": uid(80)}, None, TENANT, "admin@m365.example", "selected M365 tenant"),
+            ({"exp": time.time() - 1}, None, TENANT, "admin@m365.example", "unexpired"),
+            ({"azp": uid(81)}, None, TENANT, "admin@m365.example", "provisioning client"),
+            ({"scp": "User.Read"}, None, TENANT, "admin@m365.example", "missing approved Graph scopes"),
+            ({}, {"tid": AZURE}, TENANT, "admin@m365.example", "pinned M365 tenant"),
+            ({}, {}, TENANT, "admin@m365.example", "pinned M365 tenant"),
+            ({}, [], TENANT, "admin@m365.example", "pinned M365 tenant"),
+            ({}, None, AZURE, "admin@m365.example", "tenant or administrator"),
+            ({}, None, TENANT, "other@m365.example", "tenant or administrator"),
+        )
+        with patch.dict(workiq.os.environ, {
+            "IQ_MSAL_CACHE_DIR": "/unused-test-cache", workiq.WIZARD_ADMIN_SIGNIN: "1",
+        }), patch.object(workiq.auth_session, "public_client", return_value=self.app), \
+                patch.object(workiq, "Graph", side_effect=graph_client), patch("builtins.input") as prompt:
+            for overrides, id_claims, graph_tenant, graph_upn, error in cases:
+                with self.subTest(overrides=overrides, id_claims=id_claims,
+                                  graph_tenant=graph_tenant, graph_upn=graph_upn):
+                    payload = base64.urlsafe_b64encode(json.dumps(claims | overrides).encode()).decode().rstrip("=")
+                    token = f"header.{payload}.signature"
+                    result = {"access_token": token, "token_source": "cache", "token_type": "Bearer"}
+                    if id_claims is not None:
+                        result["id_token_claims"] = id_claims
+                    self.app.acquire_token_silent_with_error.return_value = result
+                    self.graph.tenant = graph_tenant
+                    with patch.object(self.graph, "request", return_value={
+                        "id": ADMIN, "userPrincipalName": graph_upn,
+                    }):
+                        if error:
+                            with self.assertRaisesRegex(workiq.ProvisionError, error):
+                                self.authenticate()
+                        else:
+                            self.assertIs(self.authenticate(), self.graph)
+                    self.assertNotIn(token, self.stderr.getvalue())
+        prompt.assert_not_called()
+        self.app.acquire_token_interactive.assert_not_called()
+        self.assertFalse(self.graph.writes)
+
+    def test_login_required_recovers_only_after_approval_with_same_pins_and_scopes(self):
+        self.app.acquire_token_interactive.side_effect = [self.missing_session, self.success]
+        with patch("builtins.input", return_value="yes") as prompt:
+            self.assertIs(self.authenticate(), self.graph)
+        prompt.assert_called_once()
+        calls = self.app.acquire_token_interactive.call_args_list
+        self.assertEqual([call.kwargs["prompt"] for call in calls], ["none", None])
+        self.assertEqual([call.kwargs["timeout"] for call in calls], [45, 180])
+        self.assertEqual(calls[0].args, calls[1].args)
+        self.assertTrue(all(call.kwargs["login_hint"] == "admin@m365.example" for call in calls))
+        self.assertEqual(calls[1].args[0], [f"https://graph.microsoft.com/{scope}" for scope in sorted(self.scopes)])
+        self.factory.assert_called_once_with(
+            uid(80), authority=f"https://login.microsoftonline.com/{TENANT}", exclude_scopes=["offline_access"],
+        )
+        self.token_graph.assert_called_once_with(
+            "in-memory-token", TENANT, read_only=True, expected_client_id=uid(80),
+        )
+        self.assertNotIn("in-memory-token", self.stderr.getvalue())
+        self.assertIn("NEW permissions-consent", self.stderr.getvalue())
+        self.assertFalse(self.graph.writes)
+
+    def test_wizard_opens_account_selection_or_mfa_once_without_confirmation(self):
+        for error in (self.missing_session, {"error": "interaction_required", "error_codes": [50076]},
+                      {"error": "interaction_required", "error_codes": [50079]}):
+            with self.subTest(error=error), patch.dict(workiq.os.environ, {workiq.WIZARD_ADMIN_SIGNIN: "1"}), \
+                    patch("builtins.input") as prompt:
+                self.app.acquire_token_interactive.reset_mock()
+                self.app.acquire_token_interactive.side_effect = [error, self.success]
+                self.assertIs(self.authenticate(), self.graph)
+                prompt.assert_not_called()
+                calls = self.app.acquire_token_interactive.call_args_list
+                self.assertEqual([call.kwargs["prompt"] for call in calls], ["none", None])
+                self.assertEqual(calls[0].args, calls[1].args)
+                self.assertTrue(all(call.kwargs["login_hint"] == "admin@m365.example" for call in calls))
+                self.assertEqual(calls[1].kwargs["timeout"], 180)
+        self.assertIn("automatically for the wizard", self.stderr.getvalue())
+        self.assertIn("NEW permissions-consent", self.stderr.getvalue())
+        self.assertNotIn("in-memory-token", self.stderr.getvalue())
+        self.assertFalse(self.graph.writes)
+
+    def test_wizard_automatic_signin_preserves_failure_boundaries(self):
+        for failure, expected, attempts in (
+            ("noninteractive", "interactive terminal", 1),
+            ("consent", "consent is missing", 1),
+            ("tenant", "pinned M365 tenant", 2),
+            ("admin", "tenant or administrator", 2),
+            ("scopes", "missing approved Graph scopes", 2),
+            ("timeout", "timed out", 2),
+            ("session", "interactive sign-in failed", 2),
+        ):
+            with self.subTest(failure=failure), patch.dict(workiq.os.environ, {workiq.WIZARD_ADMIN_SIGNIN: "1"}), \
+                    patch("builtins.input") as prompt:
+                self.tty.return_value = failure != "noninteractive"
+                self.graph.tenant = AZURE if failure == "admin" else TENANT
+                self.graph.scopes = frozenset() if failure == "scopes" else frozenset(self.scopes)
+                initial = ({"error": "login_required", "error_codes": [65001, 50058]}
+                           if failure == "consent" else self.missing_session)
+                retry = self.success
+                if failure == "tenant":
+                    retry = self.success | {"id_token_claims": {"tid": AZURE}}
+                elif failure == "timeout":
+                    retry = self.timeout()
+                elif failure == "session":
+                    retry = self.missing_session
+                self.app.acquire_token_interactive.reset_mock()
+                self.app.acquire_token_interactive.side_effect = [initial, retry]
+                with self.assertRaisesRegex(workiq.ProvisionError, expected):
+                    self.authenticate()
+                prompt.assert_not_called()
+                self.assertEqual(self.app.acquire_token_interactive.call_count, attempts)
+                self.assertFalse(self.graph.writes)
+
+    def test_noninteractive_or_declined_recovery_never_retries(self):
+        for tty, answer, error in ((False, "yes", "interactive terminal"), (True, "no", "not approved")):
+            with self.subTest(tty=tty):
+                self.tty.return_value = tty
+                self.app.acquire_token_interactive.reset_mock()
+                self.app.acquire_token_interactive.return_value = self.missing_session
+                with patch("builtins.input", return_value=answer) as prompt, \
+                        self.assertRaisesRegex(workiq.ProvisionError, error):
+                    self.authenticate()
+                self.assertEqual(self.app.acquire_token_interactive.call_count, 1)
+                if not tty:
+                    prompt.assert_not_called()
+        self.token_graph.assert_not_called()
+        self.assertFalse(self.graph.writes)
+
+    def test_missing_consent_and_other_errors_never_open_account_or_consent_retry(self):
+        for result, error in (
+            ({"error": "consent_required", "error_codes": [65001]}, "consent is missing"),
+            ({"error": "interaction_required", "suberror": "consent_required"}, "consent is missing"),
+            ({"error": "login_required", "error_codes": [65001, 50058]}, "consent is missing"),
+            ({"error": "invalid_client", "error_codes": [700016]}, "authentication failed"),
+            ({"error": "interaction_required", "error_codes": [65004]}, "authentication failed"),
+            ({"error": "login_required", "error_codes": [50058, 53003]}, "authentication failed"),
+            ({"error": "access_denied", "error_codes": [50076]}, "authentication failed"),
+            ({"error": "invalid_client", "error_codes": [50058]}, "authentication failed"),
+        ):
+            with self.subTest(result=result), patch("builtins.input") as prompt:
+                self.app.acquire_token_interactive.reset_mock()
+                self.app.acquire_token_interactive.return_value = result
+                with self.assertRaisesRegex(workiq.ProvisionError, error):
+                    self.authenticate()
+                prompt.assert_not_called()
+                self.assertEqual(self.app.acquire_token_interactive.call_count, 1)
+        self.token_graph.assert_not_called()
+
+    def test_recovery_rejects_wrong_tenant_admin_or_missing_scopes_without_graph_writes(self):
+        for change, expected in (
+            ("tenant", "pinned M365 tenant"),
+            ("admin", "tenant or administrator"),
+            ("scopes", "missing approved Graph scopes"),
+            ("failure", "interactive sign-in failed \\(AADSTS50058\\)"),
+        ):
+            with self.subTest(change=change):
+                self.graph.tenant = AZURE if change == "admin" else TENANT
+                self.graph.scopes = frozenset() if change == "scopes" else frozenset(self.scopes)
+                result = self.success | {"id_token_claims": {"tid": AZURE}} if change == "tenant" else self.success
+                if change == "failure":
+                    result = self.missing_session
+                self.app.acquire_token_interactive.reset_mock()
+                self.app.acquire_token_interactive.side_effect = [self.missing_session, result]
+                with patch("builtins.input", return_value="y"), self.assertRaisesRegex(workiq.ProvisionError, expected):
+                    self.authenticate()
+                self.assertEqual(self.app.acquire_token_interactive.call_count, 2)
+                self.assertFalse(self.graph.writes)
+        self.graph.tenant = TENANT
+        self.graph.scopes = frozenset(self.scopes)
+        self.graph.request = Mock(return_value={"id": ADMIN, "userPrincipalName": "other@m365.example"})
+        self.app.acquire_token_interactive.side_effect = [self.missing_session, self.success]
+        with patch("builtins.input", return_value="y"), self.assertRaisesRegex(workiq.ProvisionError, "tenant or administrator"):
+            self.authenticate()
+        self.assertFalse(self.graph.writes)
+
+    def test_interactive_timeout_stops_without_another_attempt(self):
+        self.app.acquire_token_interactive.side_effect = [self.missing_session, self.timeout()]
+        with patch("builtins.input", return_value="y"), self.assertRaisesRegex(workiq.ProvisionError, "timed out"):
+            self.authenticate()
+        self.assertEqual(self.app.acquire_token_interactive.call_count, 2)
+        self.token_graph.assert_not_called()
+        self.assertFalse(self.graph.writes)
 
 
 if __name__ == "__main__":

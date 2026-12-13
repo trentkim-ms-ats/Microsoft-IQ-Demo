@@ -1,13 +1,62 @@
 import base64
 import json
 import unittest
+import urllib.error
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from track1 import upload_fabric_notebooks as uploader
 
 
 class FabricNotebookUploadTests(unittest.TestCase):
+    def test_get_retries_read_timeout_and_returns_real_response(self):
+        for error in (TimeoutError("read timed out"), urllib.error.URLError(TimeoutError())):
+            with self.subTest(error=type(error).__name__):
+                response = MagicMock()
+                response.__enter__.return_value = response
+                response.status = 200
+                response.headers = {}
+                response.read.side_effect = [error, b'{"status":"Completed"}']
+                with (
+                    patch.object(uploader.urllib.request, "urlopen", return_value=response) as request,
+                    patch.object(uploader.time, "sleep") as sleep,
+                ):
+                    result = uploader._request("GET", uploader.FABRIC_API + "/operations/id", "token")
+                self.assertEqual(result, (200, {"status": "Completed"}, {}))
+                self.assertEqual(request.call_count, 2)
+                sleep.assert_called_once_with(2)
+
+    def test_get_timeout_retries_are_bounded(self):
+        with (
+            patch.object(uploader.urllib.request, "urlopen", side_effect=TimeoutError()) as request,
+            patch.object(uploader.time, "sleep") as sleep,
+            self.assertRaisesRegex(RuntimeError, "GET .*timed out after 3"),
+        ):
+            uploader._request("GET", uploader.FABRIC_API + "/operations/id", "token")
+        self.assertEqual(request.call_count, 3)
+        self.assertEqual(sleep.call_count, 2)
+
+    def test_post_timeout_is_not_replayed(self):
+        with (
+            patch.object(uploader.urllib.request, "urlopen", side_effect=TimeoutError()) as request,
+            patch.object(uploader.time, "sleep") as sleep,
+            self.assertRaisesRegex(RuntimeError, "POST .*reconcile its state"),
+        ):
+            uploader._request("POST", uploader.FABRIC_API + "/items", "token", {"displayName": "demo"})
+        request.assert_called_once()
+        sleep.assert_not_called()
+
+    def test_non_timeout_network_error_is_not_retried(self):
+        error = urllib.error.URLError("certificate verification failed")
+        with (
+            patch.object(uploader.urllib.request, "urlopen", side_effect=error) as request,
+            patch.object(uploader.time, "sleep") as sleep,
+            self.assertRaises(urllib.error.URLError),
+        ):
+            uploader._request("GET", uploader.FABRIC_API + "/operations/id", "token")
+        request.assert_called_once()
+        sleep.assert_not_called()
+
     def test_upload_manifest_includes_both_track1_notebooks(self):
         self.assertEqual(
             uploader.NOTEBOOKS,

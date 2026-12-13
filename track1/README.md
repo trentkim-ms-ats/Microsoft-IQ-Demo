@@ -4,7 +4,7 @@
 
 Track 1은 Lakehouse SQL 분석 엔드포인트에서 지표를 조회합니다. 원본 워크숍의 CSV 14개와 고정 쿼리 5개를 사용합니다. 로컬 다운로드와 분석 명령은 원본 무결성과 쿼리 정의를 검증하며 Fabric 조회를 대신하지 않습니다.
 
-설정은 [통합 README](../README.md)에서 시작합니다. `setup fabric` 단계는 승인된 Azure 사용자로 대상을 고정하고 생성된 항목 ID를 `.env`에 채웁니다. `python3 -m tools.verify_fabric`는 행, 지표, GraphModel을 읽기 전용으로 따로 검사합니다.
+설정은 [통합 README](../README.md)에서 시작합니다. `setup fabric` 단계는 승인된 Fabric 사용자(기본값은 Azure 사용자)로 대상을 고정하고 생성된 항목 ID를 `.env`에 채웁니다. `python3 -m tools.verify_fabric`는 행, 지표, GraphModel을 읽기 전용으로 따로 검사합니다.
 
 <a name="complete-track1-automatically"></a>
 
@@ -17,6 +17,8 @@ python3 -m tools.run_demo login azure
 python3 -m tools.run_demo setup fabric
 python3 -m tools.run_demo setup fabric --apply
 ```
+
+Fabric만 다른 계정이면 먼저 [Fabric 전용 로그인](../docs/SETUP.md#separate-fabric-login)을 실행하고, 위의 `login azure` 대신 `login fabric`으로 저장한 Fabric 로그인을 갱신합니다. 적용 확인에는 Fabric 테넌트를 사용합니다. Azure 구독·M365 계정은 바꾸지 않습니다.
 
 명령은 저장소의 Notebook과 버전이 지정된 런타임 모듈을 게시하고, Fabric 주문형 작업 API로 Notebook을 실행해 Q1–Q5와 2세대 Ontology 검증이 끝날 때까지 기다립니다. 이후 Fabric REST API로 Ontology와 연결된 GraphModel을 구성·구체화하고 그래프 유형과 쿼리 두 개를 확인합니다. 선택 사항인 Lakehouse ID가 이름으로 찾은 항목과 다르면 쓰기 전에 중단합니다. Notebook은 원본 CSV 기반 테이블을 보존하고, 형식이 지정된 `_ontology_v4` 지원 테이블을 별도로 만든 뒤 `IQ_Workshop_Track1_Ontology` 전체 정의를 갱신합니다. Ontology는 SQL 분석 엔드포인트가 아니라 OneLake를 통해 Lakehouse Delta 테이블에 직접 바인딩합니다. 표준 Decimal 컬럼은 Ontology 속성의 정밀도와 소수점 자릿수에 맞춰 `decimal(38,6)`으로 저장합니다. Fabric Graph는 Decimal 속성을 지원하지 않아 그래프에서만 `_raw` 문자열 열의 원본 값을 그대로 노출합니다. Ontology의 숫자형 Decimal 속성은 그대로 유지됩니다. 기존 Ontology 정의를 교체하므로 수동으로 추가한 정의를 먼저 백업하세요. 원본 테이블과 기존 `_ontology` 테이블을 덮어쓰거나 삭제하지 않습니다. 변경 없이 계획을 확인하려면 `--apply`를 생략합니다.
 
@@ -64,7 +66,7 @@ SQL 엔드포인트에서 고정 쿼리 하나를 실행합니다.
 python3 -m tools.live_demo --track fabric --scenario Q1
 ```
 
-실행기는 [queries.sql](queries.sql)의 승인된 Q1–Q5 문을 읽어 SQL 사용자와 결과 행을 보고합니다. 별도 테넌트 모드는 선택한 Azure CLI 사용자를 사용하고 기존 모드는 `ActiveDirectoryDefault`를 사용합니다. 이전 통합 실행은 내부 근거를 결합하기 전에 SQL과 Graph 토큰 사용자가 같은지 확인합니다.
+실행기는 [queries.sql](queries.sql)의 승인된 Q1–Q5 문을 읽어 SQL 사용자와 결과 행을 보고합니다. 전용 Fabric 프로필이 있으면 해당 사용자·캐시를 사용하며, 없으면 기존 Azure CLI 또는 레거시 `ActiveDirectoryDefault` 동작을 유지합니다. 이전 통합 실행은 내부 근거를 결합하기 전에 SQL과 Graph 토큰 사용자가 같은지 확인합니다.
 
 <a name="metric-definitions-and-caveats"></a>
 

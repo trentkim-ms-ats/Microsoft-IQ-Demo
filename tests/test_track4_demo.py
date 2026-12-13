@@ -1,6 +1,9 @@
 import base64
+import io
 import json
 import os
+import re
+import sys
 import tempfile
 import unittest
 from contextlib import contextmanager
@@ -9,7 +12,9 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 from uuid import UUID
 
+from tests.test_foundry_workiq import TARGET as WORKIQ_TARGET, response as native_workiq_response
 from tools import live_demo, run_track4_demo as track4
+from tools.metric_contract import expected_metrics
 
 NOW = datetime(2026, 11, 22, tzinfo=timezone.utc)
 WORKSPACE = "00000000-0000-0000-0000-000000000001"
@@ -79,6 +84,22 @@ def answer_with_citations(scenario, ontology="ontology-1"):
     )
 
 
+def synthesis_response(body, text):
+    evidence = json.loads(body["input"])
+    ids = re.findall(r"\[([^\]]+)\]", text)
+    if "sql-" + evidence["scenarioId"] not in ids:
+        return live_response("{}")
+    catalog = evidence["excerptCatalog"]
+    payload = {
+        "metricRows": [{"rowIndex": 0, "values": evidence["fabric"]["rows"][0]}],
+        "observations": [
+            {"citationId": citation, "quote": catalog.get(citation, {"text": "unknown"})["text"][:1200]}
+            for citation in ids if not citation.startswith("sql-")
+        ],
+    }
+    return live_response(json.dumps(payload, ensure_ascii=False))
+
+
 @contextmanager
 def mock_new_sources(*, calls=None, graph_error=None, workiq_error=None, auth_error=None):
     def graph(identity, target, key):
@@ -95,7 +116,7 @@ def mock_new_sources(*, calls=None, graph_error=None, workiq_error=None, auth_er
             raise workiq_error
         return workiq_evidence(key)
 
-    def authenticate(target):
+    def authenticate(target, *, interactive=False):
         if calls is not None:
             calls.append("workIQ-auth")
         if auth_error:
@@ -115,6 +136,109 @@ def mock_new_sources(*, calls=None, graph_error=None, workiq_error=None, auth_er
 
 
 class Track4DemoTests(unittest.TestCase):
+    def setUp(self):
+        # Retained diagnostic pipeline; the new default has separate agent tests.
+        patcher = patch.object(track4, "run", wraps=track4._run_legacy)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_unified_provision_checks_all_native_evidence_before_paid_model_creation(self):
+        for missing_web in (False, True):
+            events = []
+
+            def retrieve(identity, target, assertion, scenario, spec):
+                events.append("native")
+                return {
+                    "ontology": ontology_evidence(), "workIQ": workiq_evidence(scenario),
+                    "web": {"status": "no-evidence" if missing_web else "succeeded", "scenarioId": scenario,
+                            "citations": [{"id": "WEB-Q1-01", "url": "https://public.example", "title": "Source",
+                                           "text": "Native web grounding"}], "answer": "Native web grounding"},
+                }
+
+            def prepare(*args):
+                events.append("paid-model")
+                return "model", lambda body: synthesis_response(body, answer_with_citations("Q1"))
+
+            with (
+                patch.dict(os.environ, {"FOUNDRY_IQ_UNIFIED_KNOWLEDGE_BASE": "unified-kb"}, clear=True),
+                patch.object(track4.auth, "require_separate_identity", return_value=Mock()),
+                patch.object(track4, "_fabric_ready", return_value=(SERVER, DATABASE)),
+                patch.object(track4.fabric_graph.GraphTarget, "from_environment"),
+                patch.object(track4.fabric_graph, "verify_target"),
+                patch.object(track4, "_read_graph", return_value=graph_evidence("Q1")),
+                patch.object(track4, "_read_fixture", return_value={
+                    "queryId": "Q1", "status": "succeeded", "rows": expected_metrics()["Q1"],
+                }),
+                patch.object(track4.foundry_knowledge.KnowledgeTarget, "from_environment"),
+                patch.object(track4.foundry_knowledge, "verify_target"),
+                patch.object(track4.foundry_knowledge, "retrieve", side_effect=retrieve) as native,
+                patch.object(track4.foundry_workiq, "acquire_assertion", return_value="memory-only"),
+                patch.object(track4, "_prepare_dedicated_foundry", side_effect=prepare) as paid,
+                patch.object(track4, "_verify_inference", return_value="resp"),
+                patch.object(live_demo, "collect_web_evidence") as web,
+            ):
+                report = track4.run(NOW, scenario="Q1", provision_subscription=SUBSCRIPTION)
+            native.assert_called_once()
+            web.assert_not_called()
+            self.assertEqual(events, ["native"] if missing_web else ["native", "paid-model"])
+            self.assertEqual(report["status"], "blocked" if missing_web else "succeeded")
+            self.assertEqual(paid.call_count, 0 if missing_web else 1)
+
+    def test_unified_pipeline_uses_one_native_call_per_scenario_without_legacy_fallback(self):
+        for failed, text_only in ((False, False), (True, False), (False, True)):
+            def retrieve(identity, target, assertion, scenario, spec):
+                if failed:
+                    raise live_demo.LiveServiceError("Native source token exchange failed")
+                work = workiq_evidence(scenario)
+                if text_only:
+                    payload = native_workiq_response()
+                    payload["references"][0]["sourceData"]["parts"].pop()
+                    work = track4.foundry_workiq.parse_response(payload, WORKIQ_TARGET, scenario)
+                return {
+                    "ontology": ontology_evidence(), "workIQ": work,
+                    "web": {"status": "succeeded", "scenarioId": scenario,
+                            "citations": [{"id": f"WEB-{scenario}-01", "url": "https://public.example/source",
+                                           "title": "Source", "text": "Native web grounding"}],
+                            "answer": "Native web grounding"},
+                }
+
+            def respond(body):
+                self.assertNotIn("tools", body)
+                scenario = json.loads(body["input"])["scenarioId"]
+                return synthesis_response(body, answer_with_citations(scenario))
+
+            with (
+                patch.dict(os.environ, {"FOUNDRY_IQ_UNIFIED_KNOWLEDGE_BASE": "unified-kb"}, clear=True),
+                patch.object(track4.auth, "require_separate_identity", return_value=Mock()),
+                patch.object(track4, "_fabric_ready", return_value=(SERVER, DATABASE)),
+                patch.object(track4.fabric_graph.GraphTarget, "from_environment"),
+                patch.object(track4.fabric_graph, "verify_target"),
+                patch.object(track4.fabric_graph, "retrieve", side_effect=lambda i, t, s: graph_evidence(s)),
+                patch.object(track4.foundry_knowledge.KnowledgeTarget, "from_environment"),
+                patch.object(track4.foundry_knowledge, "verify_target"),
+                patch.object(track4.foundry_knowledge, "retrieve", side_effect=retrieve) as native,
+                patch.object(track4.foundry_workiq, "acquire_assertion", return_value="memory-only"),
+                patch.object(track4.foundry_workiq, "retrieve") as work,
+                patch.object(track4.foundry_ontology, "retrieve") as ontology,
+                patch.object(live_demo, "collect_web_evidence") as web,
+                patch.object(live_demo, "prepare_separate_foundry", return_value=("model", respond)),
+                patch.object(live_demo, "_fabric_query", side_effect=lambda s, **k: {
+                    "queryId": s, "rows": expected_metrics()[s], "status": "succeeded",
+                }),
+            ):
+                report = track4.run(NOW)
+            self.assertEqual(report["knowledgeRetrieval"], "unified")
+            self.assertEqual(native.call_count, 5)
+            self.assertEqual(report["status"], "incomplete" if failed else "succeeded")
+            if text_only:
+                for row in report["scenarios"]:
+                    self.assertEqual(row["sources"]["workIQ"]["status"], "succeeded")
+                    self.assertEqual(row["workIQ"]["citationMetadataStatus"], "not-provided")
+                    self.assertEqual(row["synthesisStatus"], "succeeded")
+            for spy in (work, ontology, web):
+                spy.assert_not_called()
+            self.assertNotIn("memory-only", json.dumps(report))
+
     def test_native_ontology_probe_runs_without_workiq_consent_but_does_not_pass_track4(self):
         setup = {
             "search": {"status": "reused"}, "ontology": {"status": "applied"},
@@ -224,7 +348,8 @@ class Track4DemoTests(unittest.TestCase):
     def _run_pipeline(self, *, fail=False, scenario=None, ontology_status="succeeded", cite=True,
                       answer=None, ontology_payload=None, ontology_error=None,
                       graph_status="succeeded", workiq_status="succeeded",
-                      graph_error=None, workiq_error=None, empty_graph=False, empty_workiq=False):
+                      graph_error=None, workiq_error=None, empty_graph=False, empty_workiq=False,
+                      interactive=False, workiq_payload=None):
         web_requests = []
         synthesis = {}
         identity = Mock()
@@ -243,7 +368,7 @@ class Track4DemoTests(unittest.TestCase):
             text = answer if answer is not None else answer_with_citations(
                 evidence["scenarioId"], ontology="ontology-1" if cite else "ontology-absent"
             )
-            return live_response(text)
+            return synthesis_response(body, text)
 
         def fabric(scenario, *, azure, target):
             self.assertIs(azure, identity)
@@ -251,8 +376,17 @@ class Track4DemoTests(unittest.TestCase):
             if fail and scenario == "Q2":
                 raise live_demo.LiveServiceError("SQL is unavailable")
             return {
-                "queryId": scenario, "status": "succeeded", "rows": [{"orders": 1}],
+                "queryId": scenario, "status": "succeeded", "rows": expected_metrics()[scenario],
                 "identity": "azure@example.com",
+            }
+
+        def workiq(identity, target, assertion, key):
+            if workiq_error:
+                raise workiq_error
+            data = workiq_payload if workiq_payload is not None else workiq_evidence(key)
+            return {
+                **data, "status": workiq_status,
+                "references": [] if empty_workiq else data["references"],
             }
 
         with (
@@ -265,7 +399,7 @@ class Track4DemoTests(unittest.TestCase):
             patch.object(track4.fabric_graph, "verify_target", return_value=Mock()),
             patch.object(track4.foundry_workiq.WorkIQTarget, "from_environment", return_value=Mock()),
             patch.object(track4.foundry_workiq, "verify_target", return_value=Mock()),
-            patch.object(track4.foundry_workiq, "acquire_assertion", return_value="in-memory-assertion"),
+            patch.object(track4.foundry_workiq, "acquire_assertion", return_value="in-memory-assertion") as signin,
             patch.object(
                 track4.fabric_graph, "retrieve", side_effect=(
                     graph_error if graph_error else
@@ -276,13 +410,7 @@ class Track4DemoTests(unittest.TestCase):
                 ),
             ) as graph_query,
             patch.object(
-                track4.foundry_workiq, "retrieve", side_effect=(
-                    workiq_error if workiq_error else
-                    lambda identity, target, assertion, key: {
-                        **workiq_evidence(key), "status": workiq_status,
-                        "references": [] if empty_workiq else workiq_evidence(key)["references"],
-                    }
-                ),
+                track4.foundry_workiq, "retrieve", side_effect=workiq,
             ) as workiq_query,
             patch.object(
                 track4.foundry_ontology, "retrieve", side_effect=ontology_error,
@@ -294,14 +422,16 @@ class Track4DemoTests(unittest.TestCase):
             patch.object(live_demo, "_work_search") as graph,
             patch.object(live_demo, "_web_search") as second_search,
         ):
-            preflight = track4.run(NOW, scenario=scenario, preflight_only=True)
+            preflight = track4.run(NOW, scenario=scenario, preflight_only=True, interactive=interactive)
             self.assertEqual(preflight["status"], "ready")
             prepare.assert_called_once_with(identity, allow_services_endpoint=True)
             sql.assert_not_called()
             graph_query.assert_not_called()
             workiq_query.assert_not_called()
+            signin.assert_not_called()
             self.assertFalse(web_requests or synthesis)
-            report = track4.run(NOW, scenario=scenario)
+            report = track4.run(NOW, scenario=scenario, interactive=interactive)
+            self.assertEqual(signin.call_args.kwargs["interactive"], interactive)
         graph.assert_not_called()
         second_search.assert_not_called()
         selected = [scenario] if scenario else list(track4.SCENARIOS)
@@ -347,6 +477,47 @@ class Track4DemoTests(unittest.TestCase):
         self.assertEqual(report["plannedScenarios"], ["Q3"])
         self.assertEqual(list(synthesis), ["Q3"])
 
+    def test_text_only_native_workiq_allows_synthesis_and_reports_its_boundary(self):
+        payload = native_workiq_response()
+        text = "See [workshop](https://tenant.sharepoint.com/sites/demo/doc)."
+        payload["references"][0]["sourceData"]["parts"] = [{"text": text}]
+        work = track4.foundry_workiq.parse_response(payload, WORKIQ_TARGET, "Q1")
+        report, synthesis = self._run_pipeline(scenario="Q1", workiq_payload=work)
+        row = report["scenarios"][0]
+        self.assertEqual(report["status"], "succeeded")
+        self.assertEqual(row["sources"]["workIQ"]["status"], "succeeded")
+        self.assertEqual(row["synthesisStatus"], "succeeded")
+        self.assertEqual(synthesis["Q1"]["excerptCatalog"]["workiq-1"]["text"], text)
+        self.assertEqual(synthesis["Q1"]["workIQ"]["citationMetadataStatus"], "not-provided")
+        self.assertEqual(synthesis["Q1"]["workIQ"]["references"][0]["links"], [])
+        self.assertNotIn("isCitedInResponse", json.dumps(row))
+        self.assertNotIn("isSourceFiltered", json.dumps(row))
+        self.assertIn("Original-document citation metadata was not supplied", row["answer"])
+        with tempfile.TemporaryDirectory() as folder:
+            path = track4.save_report(report, Path(folder), NOW)
+            saved = json.loads(path.read_text())
+            markdown = path.with_suffix(".md").read_text()
+        self.assertEqual(saved["scenarios"][0]["workIQ"]["citationMetadataStatus"], "not-provided")
+        self.assertIn("Citation metadata: not-provided", markdown)
+        self.assertIn("Missing original-document citation metadata is not a retrieval failure", markdown)
+        self.assertIn(text, markdown)
+
+    def test_explicit_interactive_run_authenticates_the_query_user_only_when_needed(self):
+        report, _ = self._run_pipeline(scenario="Q1", interactive=True)
+        self.assertEqual(report["status"], "succeeded")
+
+    def test_interactive_cli_option_reaches_the_scenario_runner(self):
+        with (
+            patch.object(sys, "argv", ["run_track4_demo", "--scenario", "Q1", "--interactive"]),
+            patch.object(sys, "stdout", io.StringIO()),
+            patch.object(track4.env_config, "load_env"),
+            patch.object(track4, "run", return_value={"status": "succeeded"}) as run,
+            patch.object(track4, "save_report", return_value=Path("demo.json")),
+        ):
+            self.assertEqual(track4.main(), 0)
+        self.assertTrue(run.call_args.kwargs["interactive"])
+        self.assertEqual(run.call_args.kwargs["scenario"], "Q1")
+
     def test_scenario_retrieves_from_configured_knowledge_base(self):
         claims = {"aud": "https://search.azure.com", "scp": "user_impersonation"}
         payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
@@ -381,6 +552,7 @@ class Track4DemoTests(unittest.TestCase):
             else:
                 response_data = {"name": "demo-kb", "knowledgeSources": [{"name": "demo-ontology"}]}
             response = Mock(status=200)
+            response.headers = {"Content-Type": "application/json"}
             response.read.return_value = json.dumps(response_data).encode()
             response.__enter__ = Mock(return_value=response)
             response.__exit__ = Mock(return_value=False)
@@ -390,7 +562,7 @@ class Track4DemoTests(unittest.TestCase):
             if "tools" in body:
                 return live_response("Public context", ["https://public.example/source"])
             synthesis.append(json.loads(body["input"]))
-            return live_response(answer_with_citations("Q1"))
+            return synthesis_response(body, answer_with_citations("Q1"))
 
         opener = Mock()
         opener.open.side_effect = search
@@ -408,7 +580,7 @@ class Track4DemoTests(unittest.TestCase):
             patch.object(live_demo, "prepare_separate_foundry", return_value=("model", respond)),
             mock_new_sources(),
             patch.object(live_demo, "_fabric_query", return_value={
-                "status": "succeeded", "queryId": "Q1", "rows": [{"orders": 1}],
+                "status": "succeeded", "queryId": "Q1", "rows": expected_metrics()["Q1"],
                 "identity": identity.account,
             }),
             patch.object(live_demo.urllib.request, "build_opener", return_value=opener),
@@ -441,7 +613,7 @@ class Track4DemoTests(unittest.TestCase):
         report, _ = self._run_pipeline(scenario="Q1", cite=False)
         self.assertEqual(report["status"], "incomplete")
         self.assertEqual(report["scenarios"][0]["synthesisStatus"], "failed")
-        self.assertIn("cite valid ontology", report["scenarios"][0]["synthesisError"])
+        self.assertIn("unknown evidence", report["scenarios"][0]["synthesisError"])
 
     def test_synthesis_rejects_unknown_ontology_citations(self):
         for answer in (
@@ -504,6 +676,8 @@ class Track4DemoTests(unittest.TestCase):
 
     def test_markdown_report_exposes_activity_and_reference_evidence(self):
         report, _ = self._run_pipeline(scenario="Q1")
+        warning = "1 retrieved document had title or content truncated to fit per-document size limits."
+        report["scenarios"][0]["workIQ"]["activity"][0]["warning"] = warning
         with tempfile.TemporaryDirectory() as folder:
             path = track4.save_report(report, Path(folder), NOW)
             markdown = path.with_suffix(".md").read_text()
@@ -515,6 +689,19 @@ class Track4DemoTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertIn(text, markdown)
         self.assertEqual(saved["scenarios"][0]["ontology"]["activity"][0]["id"], 1)
+        self.assertIn("Native retrieval warning (workIQ, activity 2):", markdown)
+        self.assertIn(warning, markdown)
+        self.assertEqual(saved["scenarios"][0]["workIQ"]["activity"][0]["warning"], warning)
+
+    def test_native_web_report_does_not_require_a_page_observation_timestamp(self):
+        report, _ = self._run_pipeline(scenario="Q1")
+        citation = report["scenarios"][0]["web"]["citations"][0]
+        citation.pop("observedAt")
+        with tempfile.TemporaryDirectory() as folder:
+            path = track4.save_report(report, Path(folder), NOW)
+            markdown = path.with_suffix(".md").read_text()
+        self.assertIn(citation["url"], markdown)
+        self.assertNotIn("None", markdown)
 
     def test_provisioned_run_reuses_checked_live_rows_and_ignores_shared_foundry_settings(self):
         identity = Mock()
@@ -525,7 +712,7 @@ class Track4DemoTests(unittest.TestCase):
             self.assertIs(azure, identity)
             self.assertEqual(target, (SERVER, DATABASE))
             return {"status": "succeeded", "queryId": scenario, "identity": "demo@example.com",
-                    "rows": [{"order": index} for index in range(track4.FIXTURE_COUNTS[scenario])]}
+                    "rows": expected_metrics()[scenario]}
 
         def provision(target, user):
             calls.append("provision")
@@ -545,7 +732,7 @@ class Track4DemoTests(unittest.TestCase):
             evidence = json.loads(body["input"])
             self.assertNotIn("identity", evidence["fabric"])
             self.assertEqual(len(evidence["fabric"]["rows"]), track4.FIXTURE_COUNTS[evidence["scenarioId"]])
-            return live_response(answer_with_citations(evidence["scenarioId"]))
+            return synthesis_response(body, answer_with_citations(evidence["scenarioId"]))
 
         with (
             patch.dict(os.environ, {"AZURE_OPENAI_ENDPOINT": "https://track3.openai.azure.com"}, clear=True),
@@ -618,7 +805,7 @@ class Track4DemoTests(unittest.TestCase):
                     side_effect=live_demo.LiveServiceError("Search unavailable") if failure == "retrieval-error" else None,
                 ) as retrieve,
                 patch.object(live_demo, "_fabric_query", return_value={
-                    "status": "succeeded", "queryId": "Q1", "rows": [{}] * track4.FIXTURE_COUNTS["Q1"],
+                    "status": "succeeded", "queryId": "Q1", "rows": expected_metrics()["Q1"],
                 }),
                 patch.object(track4.provisioning, "provision") as provision,
                 patch.object(live_demo, "_azure_foundry_responses") as respond,
@@ -648,7 +835,7 @@ class Track4DemoTests(unittest.TestCase):
                 patch.object(track4.foundry_ontology, "retrieve", return_value=ontology_evidence()),
                 mock_new_sources(**failure),
                 patch.object(live_demo, "_fabric_query", return_value={
-                    "status": "succeeded", "queryId": "Q1", "rows": [{}] * track4.FIXTURE_COUNTS["Q1"],
+                    "status": "succeeded", "queryId": "Q1", "rows": expected_metrics()["Q1"],
                 }),
                 patch.object(track4.provisioning, "provision") as provision,
                 patch.object(live_demo, "_azure_foundry_responses") as respond,

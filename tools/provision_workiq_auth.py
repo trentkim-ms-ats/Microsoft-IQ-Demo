@@ -8,7 +8,9 @@ https://learn.microsoft.com/graph/api/oauth2permissiongrant-post
 The default CLI is an offline plan. --check-existing reads the M365 tenant
 with its existing admin CLI session or WORKIQ_ADMIN_GRAPH_TOKEN. --apply uses
 that process-only token or an already approved public provisioning client and
-browser session. Tokens are never saved and missing consent never opens a prompt.
+browser session. Tokens are never saved. A missing session can open account/MFA
+sign-in after terminal approval, or automatically within the interactive wizard.
+Missing-consent errors never trigger a retry.
 
 Settings are loaded from .env; explicit arguments take precedence. Run
 ``python3 -m tools.provision_workiq_auth`` for an offline plan. After review,
@@ -24,7 +26,8 @@ consent writes have separate options. No new billing target or policy is created
 
 Application object IDs are saved immediately after creation and reused on
 restart. An ambiguous Graph write must be inspected manually. Never run two
-instances concurrently. Only non-secret IDs are saved; tokens stay in memory.
+instances concurrently. Only non-secret IDs enter demo configuration. Optional
+OS-encrypted MSAL sessions retain refresh tokens separately, never in reports.
 Exit 2 reports blocked readiness; app readiness is not a successful demo query.
 """
 
@@ -42,7 +45,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import UUID, uuid4
 
-from tools import azure_demo_auth as auth, demo_tls, env_config, live_demo, provision_foundry_iq, workiq_billing
+from tools import auth_session, azure_demo_auth as auth, browser_auth, demo_tls, env_config, live_demo, provision_foundry_iq, workiq_billing
 
 GRAPH = "https://graph.microsoft.com/v1.0"
 WORKIQ_APP = "fdcc1f02-fc51-4226-8753-f668596af7f7"
@@ -52,15 +55,26 @@ API_NAME = "IQ Workshop Work IQ API"
 CLIENT_NAME = "IQ Workshop Work IQ Client"
 TRACK2_CONFIG = Path(__file__).resolve().parents[1] / "track2/provision-config.local.json"
 ADMIN_TOKEN = "WORKIQ_ADMIN_GRAPH_TOKEN"
+WIZARD_ADMIN_SIGNIN = "IQ_WIZARD_AUTO_ADMIN_SIGNIN"
 RISK = (
     "Work IQ is Preview: queries can perform actions, incur usage-based charges, "
     "and send data outside the Azure compliance boundary. Review governance and permissions. "
     "Use only an approved billing policy and an isolated demo user."
 )
+FEDERATION_TENANT_ERROR = (
+    "This provisioning flow uses a single-tenant Work IQ app and a system-assigned Search identity. "
+    "They must share a tenant; the cross-tenant configuration failed live with AADSTS700236. "
+    "Review a same-tenant Work IQ Search target before applying; do not retry consent or change the issuer "
+    "to a tenant that does not own the Search identity."
+)
 
 
 class ProvisionError(ValueError):
     """Provisioning stopped; no automatic retry of an ambiguous write."""
+
+
+class ProvisionConsentRequiredError(ProvisionError, browser_auth.ConsentRequiredError):
+    """Provisioning-client consent must be reviewed before authentication."""
 
 
 def _id(value, name):
@@ -102,23 +116,26 @@ class Config:
         subject = _id(self.subject, "Search managed identity principal ID")
         if self.m365_tenant != m365 or self.azure_tenant != azure:
             raise ProvisionError("Use canonical lowercase tenant UUIDs.")
-        if m365 == azure:
-            raise ProvisionError("M365 and Azure tenants must differ.")
         if self.issuer != f"https://login.microsoftonline.com/{azure}/v2.0":
             raise ProvisionError("Issuer must exactly match the Azure tenant's v2.0 issuer.")
         admin = _upn(self.admin_upn, "M365 administrator")
         work = _upn(self.workiq_upn, "Work IQ user")
         track2 = _upn(self.track2_upn, "Track 2 account")
-        if work in {admin, os.environ.get("IQ_M365_ADMIN_ACCOUNT", "").strip().casefold()}:
-            raise ProvisionError("Use a non-admin demo query user, not a configured administrator.")
         azure_account = _azure_account(self.azure_account)
-        if azure_account in {admin, work, track2}:
+        if work in {admin, track2, azure_account, os.environ.get("IQ_M365_ADMIN_ACCOUNT", "").strip().casefold(),
+                    os.environ.get("IQ_AZURE_ACCOUNT", "").strip().casefold()}:
+            raise ProvisionError("Use a separate non-admin demo query user, not an operator or publisher.")
+        if m365 != azure and azure_account in {admin, track2}:
             raise ProvisionError("The Azure account must differ from M365 accounts.")
         cache = Path(self.azure_config_dir).expanduser().resolve()
         azure_cache = Path(self.azure_demo_config_dir).expanduser().resolve()
         default = (Path.home() / ".azure").resolve()
+        shared = (
+            cache == azure_cache and m365 == azure and admin == azure_account
+            and auth.same_cache_identity("IQ_WORKIQ_AZURE_CONFIG_DIR", "AZURE_CONFIG_DIR")
+        )
         if (not self.azure_config_dir or not self.azure_demo_config_dir or
-                cache in {default, azure_cache} or
+                cache == default or (cache == azure_cache and not shared) or
                 cache in azure_cache.parents or azure_cache in cache.parents):
             raise ProvisionError("Use a separate AZURE_CONFIG_DIR, distinct from Azure demo and default caches.")
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{2,119}", self.federated_name):
@@ -167,6 +184,8 @@ def verify_search_identity(config):
     tenant = _id((service.get("identity") or {}).get("tenantId"), "Search managed identity tenant")
     if principal != config.subject or tenant != config.azure_tenant:
         raise ProvisionError("Search ARM identity principal or tenant differs from the selected issuer and subject.")
+    if tenant != config.m365_tenant:
+        raise ProvisionError(FEDERATION_TENANT_ERROR)
 
 
 STATE_KEYS = frozenset({
@@ -238,7 +257,7 @@ def verify_azure_profile(config):
     """Read the existing Azure CLI profile; never log in or obtain a token."""
     path = Path(config.azure_demo_config_dir).expanduser() / "azureProfile.json"
     try:
-        profile = json.loads(path.read_text(encoding="utf-8"))
+        profile = json.loads(path.read_text(encoding="utf-8-sig"))
         defaults = [s for s in profile["subscriptions"] if s.get("isDefault") is True]
         selected = _one(defaults, "default Azure CLI subscription")
         user = selected.get("user") or {}
@@ -525,6 +544,9 @@ def provision(config, graph, approval, *, api_object_id=None, client_object_id=N
     """
     config.validate()
     approval.validate(config)
+    reuse_billing = workiq_billing.reuses_effective_policy(os.environ)
+    if reuse_billing and (approval.billing_policy is not None or approval.billing_group is not None):
+        raise workiq_billing.BillingError("Existing-effective mode cannot assign or change a billing policy/group.")
     verify_azure_profile(config)
     verify_search_identity(config)
     if state:
@@ -543,8 +565,13 @@ def provision(config, graph, approval, *, api_object_id=None, client_object_id=N
         state.check({"IQ_WORKIQ_USER_OID": user_id, "IQ_M365_TENANT_ID": config.m365_tenant,
                      "IQ_WORKIQ_ACCOUNT": config.workiq_upn})
         _preflight_saved(graph, config, state, api_object_id, client_object_id)
-    workiq_billing.verify_user(graph, user_id, approved_policy=approval.billing_policy,
-                             approved_group=approval.billing_group)
+    if reuse_billing:
+        workiq_billing.verify_review(
+            workiq_billing.effective_policy_review(graph, config.m365_tenant, user_id), os.environ,
+        )
+    else:
+        workiq_billing.verify_user(graph, user_id, approved_policy=approval.billing_policy,
+                                 approved_group=approval.billing_group)
     if work_sp is None:
         work_sp = _workiq_service(graph, enable=True)
     if state:
@@ -670,7 +697,10 @@ def audit(graph, *, tenant, azure_tenant, admin_upn, query_upn=None,
           api_object_id=None, client_object_id=None, federated_name="search-identity"):
     """Report readiness independently of Search RBAC and without modifying Graph or .env."""
     admin_id = _verify_admin(graph, tenant, admin_upn)
-    checks = {}
+    checks = {"federationTopology": (
+        {"status": "ready"} if tenant == azure_tenant
+        else {"status": "blocked", "error": FEDERATION_TENANT_ERROR}
+    )}
 
     def read(name, call):
         try:
@@ -699,11 +729,13 @@ def audit(graph, *, tenant, azure_tenant, admin_upn, query_upn=None,
     ))
     if apps is not None:
         checks["appsAndConsent"] = apps
-    ready = all(checks[key]["status"] == "ready" for key in ("workIQActivation", "queryUser", "userBilling", "appsAndConsent"))
+    ready = all(checks[key]["status"] == "ready" for key in (
+        "federationTopology", "workIQActivation", "queryUser", "userBilling", "appsAndConsent",
+    ))
     return {"mode": "read-only", "status": "ready" if ready else "blocked", "checks": checks}
 
 
-def _graph_from_token(token, tenant, *, read_only=False):
+def _graph_from_token(token, tenant, *, read_only=False, expected_client_id=None):
     claims = auth.token_claims(token)
     audience = claims.get("aud")
     scopes, expiry = claims.get("scp"), claims.get("exp")
@@ -712,21 +744,31 @@ def _graph_from_token(token, tenant, *, read_only=False):
             or not isinstance(scopes, str) or not scopes.strip()
             or type(expiry) not in (int, float) or not expiry > time.time()):
         raise ProvisionError("Use an existing, unexpired delegated Microsoft Graph token for the selected M365 tenant.")
+    if expected_client_id is not None and (claims.get("azp") or claims.get("appid")) != expected_client_id:
+        raise ProvisionError("The administrator Graph token was not issued to the pinned provisioning client.")
     return Graph(token, read_only=read_only, scopes=scopes.split())
 
 
-def _admin_cli_env(cache):
+def _admin_cli_env(cache, values=None):
+    values = os.environ if values is None else values
     root = Path(cache).expanduser()
-    blocked = [Path.home() / ".azure", auth.ROOT,
-               Path(os.environ.get("IQ_M365_AZURE_CONFIG_DIR") or Path.home() / ".azure-iq-m365-publisher")]
-    if azure_cache := os.environ.get("AZURE_CONFIG_DIR"):
-        blocked.append(Path(azure_cache))
     resolved = root.resolve()
+    blocked = [Path.home() / ".azure", auth.ROOT]
+    for key in ("AZURE_CONFIG_DIR", "IQ_FABRIC_AZURE_CONFIG_DIR", "IQ_M365_AZURE_CONFIG_DIR",
+                "IQ_WORKIQ_QUERY_AZURE_CONFIG_DIR"):
+        if values.get(key):
+            other = Path(values[key]).expanduser()
+            if (resolved == other.resolve()
+                    and auth.same_cache_identity("IQ_WORKIQ_AZURE_CONFIG_DIR", key, values)):
+                continue
+            blocked.append(other)
+    if not values.get("IQ_M365_AZURE_CONFIG_DIR"):
+        blocked.append(Path.home() / ".azure-iq-m365-publisher")
     if not root.is_absolute() or any(
         resolved.is_relative_to(path.resolve()) or path.resolve().is_relative_to(resolved) for path in blocked
     ):
         raise ProvisionError("Use the existing dedicated M365 administrator CLI cache, not the Azure or publisher cache.")
-    return dict(os.environ, AZURE_CONFIG_DIR=str(resolved))
+    return dict(values, AZURE_CONFIG_DIR=str(resolved))
 
 
 def _cached_admin_graph(tenant, admin_upn, cache, *, read_only=True):
@@ -744,8 +786,8 @@ def _cached_admin_graph(tenant, admin_upn, cache, *, read_only=True):
     return _graph_from_token(token, tenant, read_only=read_only)
 
 
-def _approved_admin_graph(tenant, admin_upn, provisioning_client_id, scopes):
-    """Authenticate in memory with an already registered, consented provisioning client."""
+def _approved_admin_graph(tenant, admin_upn, provisioning_client_id, scopes, *, read_only=False, interactive=True):
+    """Reuse the pinned client's encrypted session or authenticate with existing consent."""
     client_id = _id(provisioning_client_id, "provisioning client ID")
     try:
         import msal
@@ -755,28 +797,110 @@ def _approved_admin_graph(tenant, admin_upn, provisioning_client_id, scopes):
     except ImportError:
         raise ProvisionError("Install MSAL with `python3 -m pip install -r requirements.txt`.") from None
     try:
-        app = msal.PublicClientApplication(client_id, authority=f"https://login.microsoftonline.com/{tenant}",
-                                           exclude_scopes=["offline_access"])
-        result = app.acquire_token_interactive(
-            [f"https://graph.microsoft.com/{scope}" for scope in sorted(scopes)],
-            login_hint=admin_upn, prompt="none", timeout=45,
-        )
+        app = auth_session.public_client(msal.PublicClientApplication, client_id, tenant=tenant, account=admin_upn)
+        requested = [f"https://graph.microsoft.com/{scope}" for scope in sorted(scopes)]
+        result = auth_session.acquire(app, requested, account=admin_upn, allow_browser=interactive)
+    except auth.AzureContextError as error:
+        raise ProvisionError(str(error)) from error
     except (MsalError, BrowserInteractionTimeoutError, RequestException, OSError, ValueError):
         raise ProvisionError("Existing administrator SSO was unavailable; no interactive consent was requested.") from None
-    claims = result.get("id_token_claims") or {}
-    if not result.get("access_token") or str(claims.get("tid", "")).lower() != tenant:
-        raise ProvisionError("Existing administrator SSO or approved scopes are missing; no consent was requested.")
-    return _graph_from_token(result["access_token"], tenant)
+    if not isinstance(result, dict):
+        raise ProvisionError("Administrator authentication returned an invalid response.")
+    if not result.get("access_token"):
+        codes = result.get("error_codes")
+        codes = [code for code in codes if type(code) is int] if isinstance(codes, list) else []
+        detail = ", ".join(f"AADSTS{code}" for code in codes) or "no access token"
+        consent_required = (
+            result.get("error") == "consent_required" or result.get("suberror") == "consent_required"
+            or 65001 in codes
+        )
+        needs_signin = (
+            result.get("error") in {"login_required", "interaction_required"}
+            and all(code in {50058, 50076, 50079} for code in codes)
+        )
+        if consent_required:
+            raise ProvisionConsentRequiredError(
+                f"Administrator consent is missing ({detail}). Review the provisioning app's delegated permissions "
+                "in Entra and grant approved consent separately; no sign-in/consent retry was started."
+            )
+        if not needs_signin:
+            raise ProvisionError(
+                f"Administrator authentication failed ({detail}); check the pinned app/tenant and its approved scopes. "
+                "No sign-in/consent retry was started."
+            )
+        if not interactive:
+            raise ProvisionError(
+                f"The cached administrator app session needs initial sign-in or policy-required interaction ({detail}). "
+                "Run `python3 -m tools.run_demo login apps` in an interactive terminal; no browser was opened."
+            )
+        if not sys.stdin.isatty():
+            raise ProvisionError(
+                f"Administrator browser sign-in requires interaction ({detail}). Run the wizard in an interactive "
+                "terminal to complete account selection/MFA; CLI login alone does not establish this app's browser SSO."
+            )
+        print(
+            f"Administrator browser SSO is unavailable ({detail}); this is separate from the Azure CLI cache.\n"
+            f"Tenant: {tenant}\nAdministrator: {admin_upn}\nProvisioning client: {client_id}\n"
+            f"Already approved Graph scopes: {', '.join(sorted(scopes))}\n"
+            "Browser sign-in will reuse the existing session where possible, with these same scopes. "
+            "MFA is requested only if required. If a NEW permissions-consent page appears, "
+            "cancel it and have the administrator review initial consent separately in Entra.",
+            file=sys.stderr, flush=True,
+        )
+        if os.environ.get(WIZARD_ADMIN_SIGNIN) == "1":
+            print("Reusing Microsoft browser sign-in for this pinned administrator automatically for the wizard.",
+                  file=sys.stderr, flush=True)
+        elif input("Allow Microsoft browser sign-in for this pinned administrator if needed? [y/N]: ").strip().casefold() not in ("y", "yes"):
+            raise ProvisionError("Administrator interactive sign-in was not approved; no retry was started.")
+        try:
+            result = app.acquire_token_interactive(
+                requested, login_hint=admin_upn, prompt=None, timeout=180,
+            )
+        except (MsalError, BrowserInteractionTimeoutError, RequestException, OSError, ValueError):
+            raise ProvisionError("Administrator interactive sign-in failed or timed out; no further retry was started.") from None
+        if not isinstance(result, dict):
+            raise ProvisionError("Administrator interactive authentication returned an invalid response.")
+    if not result.get("access_token"):
+        codes = result.get("error_codes")
+        codes = [code for code in codes if type(code) is int] if isinstance(codes, list) else []
+        detail = ", ".join(f"AADSTS{code}" for code in codes) or "no access token"
+        raise ProvisionError(
+            f"Administrator interactive sign-in failed ({detail}); check the selected account and "
+            "preapproved app permissions in Entra. No further sign-in/consent retry was started."
+        )
+    claims = result.get("id_token_claims")
+    if claims is not None and (
+        not isinstance(claims, dict) or str(claims.get("tid", "")).casefold() != tenant
+    ):
+        raise ProvisionError(
+            "Administrator sign-in did not return a token for the pinned M365 tenant. Check the selected account "
+            "and preapproved app permissions; no further sign-in/consent retry was started."
+        )
+    graph = _graph_from_token(
+        result["access_token"], tenant, read_only=read_only, expected_client_id=client_id,
+    )
+    if not scopes.issubset(graph.scopes):
+        raise ProvisionError(
+            "The administrator token is missing approved Graph scopes: " + ", ".join(sorted(scopes - graph.scopes))
+            + ". Review initial consent in Entra; no consent retry was started."
+        )
+    _verify_admin(graph, tenant, admin_upn)
+    return graph
 
 
-def interactive_graph(config, provisioning_client_id, *, allow_consent_write=False, assign_billing=False):
-    config.validate()
+def administrator_scopes(*, allow_consent_write=False, assign_billing=False):
     scopes = {"User.Read", "Directory.Read.All", "Application.ReadWrite.All",
               workiq_billing.POLICY_READ_SCOPE, workiq_billing.USER_READ_SCOPE}
     if assign_billing:
         scopes.add(workiq_billing.ASSIGN_SCOPE)
     if allow_consent_write:
         scopes.add("DelegatedPermissionGrant.ReadWrite.All")
+    return scopes
+
+
+def interactive_graph(config, provisioning_client_id, *, allow_consent_write=False, assign_billing=False):
+    config.validate()
+    scopes = administrator_scopes(allow_consent_write=allow_consent_write, assign_billing=assign_billing)
     return _approved_admin_graph(config.m365_tenant, config.admin_upn, provisioning_client_id, scopes)
 
 
@@ -790,7 +914,7 @@ def main(argv=None):
     parser.add_argument("--provisioning-client-id", help="Existing interactive Graph provisioning client ID.")
     parser.add_argument("--api-object-id")
     parser.add_argument("--client-object-id")
-    parser.add_argument("--federated-name", default="search-identity")
+    parser.add_argument("--federated-name", help="Existing credential name; single-tenant migrations use a new name.")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--apply", action="store_true")
     mode.add_argument("--check-existing", action="store_true",
@@ -818,9 +942,10 @@ def main(argv=None):
                 raise ProvisionError(f"Set {key} or pass its corresponding CLI argument.")
             return result.strip()
         m365 = _id(selected(args.m365_tenant, "IQ_M365_TENANT_ID"), "M365 tenant")
-        azure = _id(selected(args.azure_tenant, "IQ_AZURE_TENANT_ID"), "Azure tenant")
-        if m365 == azure:
-            raise ProvisionError("M365 and Azure tenants must differ.")
+        search_identity = auth.require_search_identity() if auth.search_uses_fabric() else None
+        azure = _id(args.azure_tenant if args.azure_tenant is not None
+                    else search_identity.tenant if search_identity else selected(None, "IQ_AZURE_TENANT_ID"),
+                    "Search tenant")
         admin = args.admin_upn if args.admin_upn is not None else (
             os.environ.get("IQ_WORKIQ_ADMIN_ACCOUNT") or os.environ.get("IQ_M365_ADMIN_ACCOUNT", "")
         )
@@ -832,6 +957,8 @@ def main(argv=None):
             or str(Path.home() / ".azure-iq-m365-admin")
         )
         token = os.environ.pop(ADMIN_TOKEN, None)
+        if args.federated_name is None:
+            args.federated_name = os.environ.get("IQ_WORKIQ_FEDERATED_NAME", "").strip() or "search-identity"
         if args.check_existing:
             graph = (_graph_from_token(token, m365, read_only=True) if token is not None
                      else _cached_admin_graph(m365, admin, cache))
@@ -846,11 +973,14 @@ def main(argv=None):
         track2 = selected(args.track2_upn, "IQ_M365_ACCOUNT")
         config = Config(
             m365, azure, admin, selected(work, "IQ_WORKIQ_ACCOUNT"),
-            selected(args.azure_account, "IQ_AZURE_ACCOUNT"),
+            args.azure_account if args.azure_account is not None else (
+                search_identity.account if search_identity else selected(None, "IQ_AZURE_ACCOUNT")),
             args.issuer if args.issuer is not None else f"https://login.microsoftonline.com/{azure}/v2.0",
             selected(args.subject, "IQ_SEARCH_PRINCIPAL_ID"),
             cache,
-            selected(args.azure_demo_config_dir, "AZURE_CONFIG_DIR"), track2, args.federated_name,
+            args.azure_demo_config_dir if args.azure_demo_config_dir is not None else (
+                search_identity.config_dir if search_identity else selected(None, "AZURE_CONFIG_DIR")),
+            track2, args.federated_name,
         )
         approval = Approval(
             args.apply, args.confirm_tenant, args.ack_preview_and_billing, args.grant_user_consent,
@@ -863,12 +993,14 @@ def main(argv=None):
             raise ProvisionError("IQ_SEARCH_PRINCIPAL_ID conflicts with the selected Search principal.")
         print(RISK, file=sys.stderr)
         if not args.apply:
+            blockers = [FEDERATION_TENANT_ERROR] if config.azure_tenant != config.m365_tenant else []
             print(json.dumps({"mode": "offline-plan", "tenant": config.m365_tenant,
+                              "status": "blocked" if blockers else "planned", "blockers": blockers,
                               "operations": ["verify effective Work IQ billing and query user",
                                              "Work IQ API app", "localhost client",
                                              "federated identity", "verify delegated consent"],
                               "consentChanges": False}, indent=2))
-            return 0
+            return 2 if blockers else 0
         approval.validate(config)
         state = LocalState(args.env_file, original_env)
         api_object_id = state.object_id("IQ_WORKIQ_API_OBJECT_ID", args.api_object_id or os.environ.get("IQ_WORKIQ_API_OBJECT_ID"))

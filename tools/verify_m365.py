@@ -3,21 +3,23 @@
 import argparse
 import html
 import json
+import os
 import re
 import sys
 import time
 from collections import defaultdict
 from pathlib import Path
-from urllib.parse import quote, urlencode
+from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
 
-from tools import provision_m365 as provision, publish_m365 as publisher
+from tools import env_config, provision_m365 as provision, publish_m365 as publisher
 from tools.live_demo import GRAPH_API, LiveServiceError, _graph_search, _read_json
-from tools.m365_auth import publisher_profile, publisher_token
+from tools.m365_auth import publisher_profile, publisher_token, query_account, query_token, user_profile
 
 READ_SCOPES = {
     "User.Read", "Team.ReadBasic.All", "Channel.ReadBasic.All", "ChannelMessage.Read.All",
-    "Sites.Read.All", "Files.Read.All", "Mail.Read",
+    "Sites.Read.All", "Files.Read.All", "Mail.Read", "Chat.Read",
 }
+QUERY_SCOPES = {"User.Read", "Sites.Read.All", "Files.Read.All", "ChannelMessage.Read.All", "Chat.Read"}
 
 
 def _get(path, fields, token):
@@ -33,8 +35,8 @@ def _read_documents(config, items, receipts, token, failures):
     roots, ids = {}, defaultdict(set)
     for source in ("SharePoint", "OneDrive"):
         target = config[source.casefold()]
-        paths = {Path(folder).parent.as_posix() for folder in target["aclFolders"].values()}
-        for path in sorted(paths | set(target["aclFolders"].values())):
+        paths = {Path(folder).parent.as_posix() for folder in target["folders"].values()}
+        for path in sorted(paths | set(target["folders"].values())):
             try:
                 folder = _get(_drive_target(target, path), "id,folder,webUrl", token)
                 if not isinstance(folder.get("folder"), dict) or not folder.get("webUrl"):
@@ -47,7 +49,7 @@ def _read_documents(config, items, receipts, token, failures):
         for item in (entry for entry in items if entry["source"] == source):
             key = item["id"]
             filename = Path(item["location"]).name
-            folder = target["aclFolders"][item["acl"]]
+            folder = target["folders"][item["collection"]]
             try:
                 remote = _get(_drive_target(target, f"{folder}/{filename}"), "id,name,file,webUrl", token)
                 receipt_id = receipts.get(key, {}).get("id")
@@ -159,8 +161,93 @@ def _read_teams(config, receipts, token, failures):
     return verified_channels, verified_threads
 
 
-def _search_scenarios(roots, document_ids, subjects, threads, token):
-    results = {}
+def _teams_message_key(hit):
+    if not isinstance(hit, dict):
+        return None
+    channel = hit.get("channelIdentity")
+    if (
+        isinstance(channel, dict)
+        and all(isinstance(channel.get(key), str) and channel[key] for key in ("teamId", "channelId"))
+        and isinstance(hit.get("id"), str) and hit["id"]
+    ):
+        return channel["teamId"].casefold(), channel["channelId"], hit["id"]
+    url = urlsplit(hit.get("url") or "")
+    parts = url.path.split("/")
+    team = parse_qs(url.query).get("groupId", [])
+    if (
+        url.scheme == "https" and url.netloc == "teams.microsoft.com"
+        and len(parts) == 5 and parts[1:3] == ["l", "message"] and len(team) == 1
+        and parts[3] and parts[4] and unquote(parts[4]) == hit.get("id")
+    ):
+        return team[0].casefold(), unquote(parts[3]), unquote(parts[4])
+    return None
+
+
+def _published_teams_keys(config, receipts, threads):
+    result = set()
+    for key in threads:
+        receipt = receipts[key]
+        channel = receipt["channel"]
+        result.update(
+            (config["teams"]["teamId"].casefold(), config["teams"]["channels"][channel], message)
+            for message in receipt["messageIds"]
+        )
+    return result
+
+
+def _teams_search_matches(config, receipts, threads, hits, token, identity_cache):
+    known = _published_teams_keys(config, receipts, threads)
+    expected = {}
+    for key, texts in threads.items():
+        receipt = receipts[key]
+        channel_id = config["teams"]["channels"][receipt["channel"]]
+        for message_id, text in zip(receipt["messageIds"], texts):
+            expected[channel_id, message_id] = receipt.get("threadId"), text
+    matches, reconciliations = set(), []
+    for hit in hits:
+        key = _teams_message_key(hit)
+        if key is None or key[1:] not in expected:
+            continue
+        canonical = (config["teams"]["teamId"].casefold(), *key[1:])
+        if canonical in matches:
+            continue
+        if key not in known:
+            pair = key[1:]
+            if pair not in identity_cache:
+                parent_id, text = expected[pair]
+                if not parent_id:
+                    raise LiveServiceError("Teams search identity reconciliation needs a recorded parent message.")
+                path = (
+                    f"teams/{quote(config['teams']['teamId'], safe='')}"
+                    f"/channels/{quote(pair[0], safe='')}/messages/{quote(parent_id, safe='')}"
+                )
+                if pair[1] != parent_id:
+                    path += f"/replies/{quote(pair[1], safe='')}"
+                message = _get(path, "id,channelIdentity,body,deletedDateTime,webUrl", token)
+                if (
+                    not isinstance(message, dict) or _teams_message_key(message) != canonical
+                    or message.get("deletedDateTime") or not message.get("webUrl")
+                    or not isinstance(message.get("body"), dict)
+                    or not isinstance(message["body"].get("content"), str)
+                    or not isinstance(message["body"].get("contentType", ""), str)
+                    or _message_text(message["body"]) != text
+                ):
+                    raise LiveServiceError(
+                        "Teams search identity did not reconcile to the exact current published message."
+                    )
+                identity_cache[pair] = canonical
+            if identity_cache[pair] != canonical:
+                raise LiveServiceError("Teams search identity reconciliation changed its source binding.")
+            reconciliations.append({
+                "searchTeamId": key[0], "canonicalTeamId": canonical[0],
+                "channelId": pair[0], "messageId": pair[1],
+            })
+        matches.add(canonical)
+    return matches, reconciliations
+
+
+def _search_scenarios(roots, document_ids, subjects, threads, token, *, config, receipts, mailbox_token=None):
+    results, identity_cache = {}, {}
     for scenario_id, scenario in _read_json("track4/scenarios.json").items():
         terms = scenario["workSearchTerms"]
         query = " OR ".join(f'"{term}"' for term in terms)
@@ -177,7 +264,10 @@ def _search_scenarios(roots, document_ids, subjects, threads, token):
                 restriction = " OR ".join(f'path:"{path}"' for path in paths)
                 entity, field, verified = "driveItem", "id", document_ids.get(source, set())
             try:
-                hits = _graph_search(entity, f"({query}) AND ({restriction})", token, size=50)
+                hits = _graph_search(
+                    entity, f"({query}) AND ({restriction})",
+                    mailbox_token if source == "Outlook" and mailbox_token else token, size=50,
+                )
                 count = len({hit[field] for hit in hits if hit.get(field) in verified})
                 sources[source] = {"status": "matched" if count else "no-evidence", "publishedHits": count}
             except LiveServiceError as error:
@@ -190,6 +280,17 @@ def _search_scenarios(roots, document_ids, subjects, threads, token):
             "publishedThreadHits": sum(count > 0 for count in matches),
             "publishedMessageHits": sum(matches),
         }
+        try:
+            hits = _graph_search("chatMessage", f'({query}) AND "Original role"', token, size=50)
+            matches, reconciliations = _teams_search_matches(
+                config, receipts, threads, hits, token, identity_cache,
+            )
+            sources["Teams"] = {
+                "status": "matched" if matches else "no-evidence", "publishedMessageHits": len(matches),
+                "identityReconciliations": reconciliations,
+            }
+        except LiveServiceError as error:
+            sources["Teams"] = {"status": "failed", "error": str(error)}
         results[scenario_id] = sources
     return results
 
@@ -205,21 +306,33 @@ def receipt_failures(items, receipts):
 
 
 def _search_passed(scenarios):
-    return all(
-        all(sources[name]["status"] != "failed" for name in ("SharePoint", "OneDrive", "Outlook"))
+    return bool(scenarios) and all(
+        all(sources[name]["status"] != "failed" for name in ("SharePoint", "OneDrive", "Outlook", "Teams"))
         and any(sources[name]["status"] == "matched" for name in ("SharePoint", "OneDrive", "Outlook"))
+        and sources["Teams"]["status"] == "matched"
         for sources in scenarios.values()
     )
 
 
-def verify(config, items, state, token, *, wait_for_index=False):
+def verify(config, items, state, token, *, wait_for_index=False, interactive=False):
     publisher_profile(config, token, READ_SCOPES)
+    account = query_account(config)
+    search_token = query_token(config, QUERY_SCOPES, interactive=interactive)
+    user_profile(config["tenantId"], account, search_token, QUERY_SCOPES, label="demo query user")
     receipts = state["items"]
     failures = receipt_failures(items, receipts)
+    content_current = state.get("contentVersion") == publisher.m365_content.VERSION
+    if not content_current:
+        failures["contentVersion"] = (
+            "These are historical publication receipts, not proof of the corrected corpus. "
+            "Reconcile and approve a separate corrected publication; never clear receipts to resend automatically."
+        )
     roots, document_ids = _read_documents(config, items, receipts, token, failures)
     subjects = _read_outlook(items, receipts, token, failures)
     channels, threads = _read_teams(config, receipts, token, failures)
-    scenarios = _search_scenarios(roots, document_ids, subjects, threads, token)
+    scenarios = _search_scenarios(
+        roots, document_ids, subjects, threads, search_token, config=config, receipts=receipts, mailbox_token=token,
+    )
     if wait_for_index and not failures:
         for _ in range(3):
             if _search_passed(scenarios) or any(
@@ -227,10 +340,16 @@ def verify(config, items, state, token, *, wait_for_index=False):
             ):
                 break
             time.sleep(30)
-            scenarios = _search_scenarios(roots, document_ids, subjects, threads, token)
+            scenarios = _search_scenarios(
+                roots, document_ids, subjects, threads, search_token, config=config, receipts=receipts, mailbox_token=token,
+            )
     return {
         "executionMode": "live-read-only",
+        "queryUpn": account,
+        "mailboxUpn": config["publisherUpn"],
         "publicationVerified": not failures,
+        "contentVersion": state.get("contentVersion", "original-archive"),
+        "contentVersionVerified": content_current,
         "readBack": {
             "SharePoint": len(document_ids["SharePoint"]),
             "OneDrive": len(document_ids["OneDrive"]),
@@ -242,18 +361,25 @@ def verify(config, items, state, token, *, wait_for_index=False):
         "failures": failures,
         "graphSearchSmokePassed": _search_passed(scenarios),
         "scenarios": scenarios,
-        "teamsMicrosoftSearch": "not-tested (direct channel reads do not test the Microsoft Search index)",
-        "restrictedAccess": "not-tested",
+        "teamsMicrosoftSearch": {
+            "status": "succeeded" if scenarios and all(row["Teams"]["status"] == "matched" for row in scenarios.values())
+            else "incomplete",
+        },
+        "verificationPassed": not failures and _search_passed(scenarios),
     }
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=provision.PUBLISH_CONFIG_PATH)
-    parser.add_argument("--interactive", action="store_true", help="Use an existing publisher browser session without a consent prompt.")
+    parser.add_argument(
+        "--interactive", action="store_true",
+        help="Allow one same-scope publisher/demo-user account-selection or MFA recovery; never grant consent.",
+    )
     parser.add_argument("--wait-for-index", action="store_true", help="Briefly poll search evidence after a new publication.")
     args = parser.parse_args()
     try:
+        env_config.load_env()
         config = json.loads(args.config.read_text(encoding="utf-8"))
         items = publisher._catalog()
         publisher._validate_config(config, items)
@@ -261,12 +387,16 @@ def main():
         if not state["items"]:
             raise LiveServiceError("No publication receipts were found; verify after publishing.")
         publisher._validate_state_context(config, state, allow_legacy=True)
-        token = publisher_token(config, READ_SCOPES, interactive=args.interactive, existing_consent=True)
-        result = verify(config, items, state, token, wait_for_index=args.wait_for_index)
+        token = publisher_token(
+            config, READ_SCOPES, interactive=args.interactive and not os.environ.get("GRAPH_ACCESS_TOKEN"),
+            existing_consent=True,
+        )
+        result = verify(config, items, state, token, wait_for_index=args.wait_for_index, interactive=args.interactive)
         print(json.dumps(result, ensure_ascii=False, indent=2), flush=True)
-        return 0 if result["publicationVerified"] and result["graphSearchSmokePassed"] else 1
+        return 0 if result["verificationPassed"] else 1
     except (OSError, json.JSONDecodeError, KeyError, LiveServiceError) as error:
         print(f"M365 verification failed: {error}", file=sys.stderr)
+        print(json.dumps({"status": "blocked", "error": str(error)}), flush=True)
         return 1
 
 

@@ -39,6 +39,38 @@ class FoundryOntologyTests(unittest.TestCase):
         self.identity = Mock(account="demo@example.com")
         self.identity.token.return_value = user_token()
 
+    def test_separate_fabric_identity_is_used_but_other_tenant_never_reaches_search(self):
+        fabric = Mock(account="fabric@example.test", tenant="fabric-tenant")
+        fabric.token.return_value = user_token()
+        self.identity.tenant = fabric.tenant
+        with patch.object(auth, "fabric_identity", return_value=fabric), patch.object(
+            live_demo, "_json_request", return_value=retrieval_response()
+        ):
+            result = ontology.retrieve(self.identity, TARGET, "Find linked orders")
+        self.assertEqual(result["identity"], "fabric@example.test")
+        fabric.token.assert_called_with(scope=ontology.SEARCH_SCOPE)
+        self.identity.token.assert_not_called()
+        self.identity.tenant = "other-tenant"
+        with patch.object(auth, "fabric_identity", return_value=fabric), patch.object(live_demo, "_json_request") as request:
+            with self.assertRaisesRegex(auth.AzureContextError, "same tenant"):
+                ontology.verify_target(self.identity, TARGET)
+            request.assert_not_called()
+
+    def test_split_search_retrieval_uses_b_while_the_answer_operator_stays_in_a(self):
+        fabric = Mock(account="fabric@example.test", tenant="tenant-b")
+        fabric.token.return_value = user_token()
+        self.identity.tenant = "tenant-a"
+        with (
+            patch.object(auth, "search_identity", return_value=fabric) as select,
+            patch.object(auth, "fabric_identity", return_value=fabric),
+            patch.object(live_demo, "_json_request", return_value=retrieval_response()) as request,
+        ):
+            result = ontology.retrieve(self.identity, TARGET, "Find linked orders")
+        select.assert_called_once_with(self.identity)
+        self.identity.token.assert_not_called()
+        self.assertEqual(request.call_args.kwargs["token"], fabric.token.return_value)
+        self.assertEqual(result["identity"], fabric.account)
+
     def test_target_rejects_untrusted_endpoint_and_invalid_names(self):
         env = {
             "FOUNDRY_IQ_SEARCH_ENDPOINT": TARGET.endpoint,

@@ -8,7 +8,7 @@ import time
 from dataclasses import dataclass
 from uuid import UUID
 
-from tools import azure_demo_auth as auth, foundry_ontology, live_demo, webiq
+from tools import auth_session, azure_demo_auth as auth, browser_auth, foundry_ontology, live_demo, webiq
 
 QUESTIONS = {
     "Q1": (
@@ -85,8 +85,10 @@ class WorkIQTarget:
 
     @classmethod
     def from_environment(cls, ontology_target):
+        unified = os.environ.get("FOUNDRY_IQ_UNIFIED_KNOWLEDGE_BASE", "").strip()
+        base_key = "FOUNDRY_IQ_UNIFIED_KNOWLEDGE_BASE" if unified else "FOUNDRY_IQ_WORKIQ_KNOWLEDGE_BASE"
         names = (
-            "FOUNDRY_IQ_WORKIQ_KNOWLEDGE_BASE", "FOUNDRY_IQ_WORKIQ_SOURCE",
+            base_key, "FOUNDRY_IQ_WORKIQ_SOURCE",
             "IQ_WORKIQ_USER_OID", "IQ_WORKIQ_APP_ID", "IQ_WORKIQ_CLIENT_ID",
         )
         values = {name: os.environ.get(name, "").strip() for name in names}
@@ -98,14 +100,16 @@ class WorkIQTarget:
                 "Review Work IQ Preview costs, data handling, and action capabilities, then set "
                 "IQ_WORKIQ_PREVIEW_ACK=acknowledged."
             )
-        for name in ("FOUNDRY_IQ_WORKIQ_KNOWLEDGE_BASE", "FOUNDRY_IQ_WORKIQ_SOURCE"):
+        for name in (base_key, "FOUNDRY_IQ_WORKIQ_SOURCE"):
             if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,127}", values[name]):
                 raise auth.AzureContextError(f"{name} must be a valid lowercase Search resource name.")
-        if values["FOUNDRY_IQ_WORKIQ_KNOWLEDGE_BASE"] == ontology_target.knowledge_base:
+        if unified and unified != ontology_target.knowledge_base:
+            raise auth.AzureContextError("Work IQ and Ontology must use the selected unified knowledge base.")
+        if not unified and values[base_key] == ontology_target.knowledge_base:
             raise auth.AzureContextError("Work IQ requires a separate, dedicated knowledge base.")
         tenant, account = _m365_context()
         return cls(
-            ontology_target.endpoint, values["FOUNDRY_IQ_WORKIQ_KNOWLEDGE_BASE"],
+            ontology_target.endpoint, values[base_key],
             values["FOUNDRY_IQ_WORKIQ_SOURCE"], tenant, account,
             _uuid(values["IQ_WORKIQ_USER_OID"], "IQ_WORKIQ_USER_OID"),
             _uuid(values["IQ_WORKIQ_APP_ID"], "IQ_WORKIQ_APP_ID"),
@@ -119,20 +123,23 @@ class WorkIQTarget:
         )
 
 
-def verify_target(identity, target):
-    """Verify the dedicated source and the cross-tenant app configuration."""
-    if target.tenant == identity.tenant:
-        raise auth.AzureContextError("Work IQ must use the separately configured Track 2 tenant.")
+def verify_target(identity, target, *, verify_base=True):
+    """Verify the dedicated source and its pinned app/tenant configuration."""
+    if target.account == identity.account:
+        raise auth.AzureContextError("Work IQ must use a separate query user, not the Azure operator.")
+    identity = auth.search_identity(identity)
+    if target.account == identity.account:
+        raise auth.AzureContextError("Work IQ must use a separate query user, not the Azure operator.")
     token = foundry_ontology._token(identity)
     kb = live_demo._json_request(
         target.url("knowledgebases", target.knowledge_base), token=token,
         no_redirect=True, expected_status=200,
-    )
+    ) if verify_base else None
     source = live_demo._json_request(
         target.url("knowledgesources", target.source), token=token,
         no_redirect=True, expected_status=200,
     )
-    if (
+    if verify_base and (
         not isinstance(kb, dict) or kb.get("name") != target.knowledge_base
         or not isinstance(kb.get("knowledgeSources"), list)
         or len(kb["knowledgeSources"]) != 1
@@ -146,7 +153,10 @@ def verify_target(identity, target):
         not isinstance(source, dict) or source.get("name") != target.source
         or source.get("kind") != "workIQ" or not isinstance(app, dict)
         or str(app.get("applicationId", "")).lower() != target.app_id
-        or str(app.get("tenantId", "")).lower() != target.tenant
+        or (
+            str(app.get("tenantId", "")).lower() != target.tenant
+            and not (app.get("tenantId") is None and target.tenant == identity.tenant)
+        )
     ):
         raise auth.AzureContextError("The Work IQ source does not match the selected app and M365 tenant.")
     credential = _uuid(app.get("federatedCredentialId"), "Work IQ federatedCredentialId")
@@ -177,8 +187,8 @@ def _validate_assertion(token, target):
     return token
 
 
-def acquire_assertion(target):
-    """Use the selected user's existing browser session without asking for consent."""
+def acquire_assertion(target, *, interactive=False, silent_only=False):
+    """Use existing SSO, optionally recovering the preapproved account/MFA once."""
     try:
         from msal import PublicClientApplication
         from msal.exceptions import MsalError
@@ -189,25 +199,36 @@ def acquire_assertion(target):
             "Install the Python dependencies with `python3 -m pip install -r requirements.txt`."
         ) from error
     try:
-        client = PublicClientApplication(
-            target.client_id, authority=f"https://login.microsoftonline.com/{target.tenant}",
-            exclude_scopes=["offline_access"],
+        requested = [f"api://{target.app_id}/access_as_user"]
+        client = auth_session.public_client(
+            PublicClientApplication, target.client_id, tenant=target.tenant, account=target.account,
         )
-        print("Using the existing Work IQ browser session without a consent prompt.", file=sys.stderr, flush=True)
-        result = client.acquire_token_interactive(
-            [f"api://{target.app_id}/access_as_user"],
-            login_hint=target.account, prompt="none", timeout=45,
+        print("Reusing the pinned Work IQ session with silent refresh first.", file=sys.stderr, flush=True)
+        result = auth_session.acquire(
+            client, requested, account=target.account,
+            allow_browser=not silent_only and (
+                interactive or os.environ.get(browser_auth.WIZARD_USER_SIGNIN) == "1"
+                or not os.environ.get("IQ_MSAL_CACHE_DIR", "").strip()
+            ),
         )
+        browser_auth.require_existing_consent(result, label="Work IQ")
+        if not silent_only:
+            result = browser_auth.recover_signin(
+                client, result, requested, tenant=target.tenant, account=target.account,
+                client_id=target.client_id, label="Work IQ", interactive=interactive,
+            )
     except BrowserInteractionTimeoutError:
         raise live_demo.LiveServiceError("Work IQ browser sign-in timed out without a token.") from None
     except (MsalError, RequestException):
         raise live_demo.LiveServiceError("Microsoft sign-in failed for the configured Work IQ application.") from None
     token = result.get("access_token") if isinstance(result, dict) else None
     if not isinstance(token, str) or not token:
-        error = result.get("error", "no token") if isinstance(result, dict) else "no token"
+        _, _, detail = browser_auth._failure_details(result)
         raise live_demo.LiveServiceError(
-            f"Work IQ SSO failed: {error}. An existing browser session and preapproved "
-            "access_as_user are required; no prompt was requested."
+            f"Work IQ SSO failed: {detail}. An existing browser session and preapproved "
+            "access_as_user are required. For missing SSO, run "
+            "`python3 -m tools.run_track4_demo --interactive` or `python3 -m wizard.backup --resume` "
+            "in an interactive terminal; neither command grants new consent."
         )
     return _validate_assertion(token, target)
 
@@ -217,10 +238,11 @@ def _safe_link(value):
 
 
 def retrieve(identity, target, assertion, scenario):
-    """Retrieve cited Work IQ passages using the separately authenticated user."""
+    """Retrieve Work IQ passages using the separately authenticated user."""
     if scenario not in QUESTIONS:
         raise ValueError(f"Unknown Work IQ scenario: {scenario}")
     _validate_assertion(assertion, target)
+    identity = auth.search_identity(identity)
     token = foundry_ontology._token(identity)
     question = QUESTIONS[scenario]
     response = live_demo._json_request(
@@ -243,6 +265,12 @@ def retrieve(identity, target, assertion, scenario):
             }],
         },
     )
+    return parse_response(response, target, scenario)
+
+
+def parse_response(response, target, scenario):
+    """Validate native passages and report optional structured citation metadata."""
+    question = QUESTIONS[scenario]
     if (
         not isinstance(response, dict) or not isinstance(response.get("activity"), list)
         or not isinstance(response.get("references"), list)
@@ -254,15 +282,18 @@ def retrieve(identity, target, assertion, scenario):
         and item.get("knowledgeSourceName") == target.source
     ]
     if not activities or any(
-        item.get("error") or item.get("warning")
+        item.get("error") or (
+            item.get("warning") and not foundry_ontology.document_truncation_warning(item)
+        )
         for item in response["activity"] if isinstance(item, dict)
     ):
-        raise live_demo.LiveServiceError("Foundry IQ did not complete Work IQ without errors or warnings.")
+        raise live_demo.LiveServiceError("Foundry IQ did not complete Work IQ without blocking errors or warnings.")
     activity_ids = {item.get("id") for item in activities if type(item.get("id")) is int}
     if len(activity_ids) != len(activities):
         raise live_demo.LiveServiceError("Foundry IQ returned invalid Work IQ activity IDs.")
 
     references = []
+    metadata_presence = set()
     for ref in response["references"]:
         if (
             not isinstance(ref, dict) or ref.get("type") != "workIQ"
@@ -273,6 +304,7 @@ def retrieve(identity, target, assertion, scenario):
         ):
             raise live_demo.LiveServiceError("Foundry IQ returned an unverified Work IQ reference.")
         texts, links = [], []
+        has_citation_metadata = False
         invalid_cited_source = False
         for part in ref["sourceData"]["parts"]:
             if not isinstance(part, dict):
@@ -280,6 +312,7 @@ def retrieve(identity, target, assertion, scenario):
             if isinstance(part.get("text"), str) and part["text"].strip():
                 texts.append(part["text"].strip())
             if part.get("mediaType") == "application/vnd.ms-workiq-reference":
+                has_citation_metadata = True
                 citations = part.get("data")
                 if not isinstance(citations, dict):
                     raise live_demo.LiveServiceError("Foundry IQ returned invalid Work IQ citations.")
@@ -293,16 +326,23 @@ def retrieve(identity, target, assertion, scenario):
                             links.append({"id": source_id, "url": citation["targetLink"]})
                         else:
                             invalid_cited_source = True
-        if texts and links and not invalid_cited_source:
+        metadata_presence.add(has_citation_metadata)
+        # Missing metadata is not a failed retrieval; explicit citation restrictions still apply.
+        if texts and (links or not has_citation_metadata) and not invalid_cited_source:
             references.append({
                 "citationId": f"workiq-{len(references) + 1}",
                 "id": ref["id"],
                 "activitySource": ref["activitySource"],
                 "text": "\n".join(texts),
                 "links": links,
+                "citationMetadataStatus": "provided" if has_citation_metadata else "not-provided",
             })
     return {
         "status": "succeeded" if references else "no-evidence",
+        "citationMetadataStatus": (
+            "provided" if metadata_presence == {True}
+            else "partial" if True in metadata_presence else "not-provided"
+        ),
         "scenarioId": scenario,
         "query": question,
         "knowledgeBase": target.knowledge_base,

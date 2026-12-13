@@ -19,7 +19,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tools import env_config
-from tools.azure_demo_auth import require_separate_identity, separate_identity
+from tools.azure_demo_auth import require_fabric_identity, fabric_identity
 from tools.demo_tls import create_https_context
 
 FABRIC_API = "https://api.fabric.microsoft.com/v1"
@@ -31,7 +31,7 @@ MAX_OPERATION_POLLS = 60
 
 
 def _get_token() -> str:
-    identity = separate_identity()
+    identity = fabric_identity()
     if identity:
         return identity.token(resource="https://api.fabric.microsoft.com")
     try:
@@ -71,18 +71,41 @@ def _request(
         headers["Content-Type"] = "application/json"
         data = json.dumps(body, ensure_ascii=False).encode("utf-8")
     request = urllib.request.Request(url, data=data, headers=headers, method=method)
-    try:
-        with urllib.request.urlopen(
-            request, context=create_https_context(), timeout=60
-        ) as response:
-            raw = response.read()
-            payload = json.loads(raw.decode("utf-8")) if raw else None
-            return response.status, payload, response.headers
-    except urllib.error.HTTPError as error:
-        details = error.read().decode("utf-8", "replace")
-        raise RuntimeError(
-            f"Fabric API {method} {url} returned HTTP {error.code}: {details}"
-        ) from error
+    attempts = 3 if method == "GET" else 1
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            with urllib.request.urlopen(
+                request, context=create_https_context(), timeout=60
+            ) as response:
+                raw = response.read()
+                payload = json.loads(raw.decode("utf-8")) if raw else None
+                return response.status, payload, response.headers
+        except urllib.error.HTTPError as error:
+            details = error.read().decode("utf-8", "replace")
+            raise RuntimeError(
+                f"Fabric API {method} {url} returned HTTP {error.code}: {details}"
+            ) from error
+        except (TimeoutError, urllib.error.URLError) as error:
+            reason = error.reason if isinstance(error, urllib.error.URLError) else error
+            if not isinstance(reason, TimeoutError):
+                raise
+            if attempt == attempts:
+                warning = (
+                    "" if method == "GET"
+                    else " The operation may have succeeded; reconcile its state before retrying."
+                )
+                raise RuntimeError(
+                    f"Fabric API {method} {url} timed out after {attempts} attempt(s).{warning}"
+                ) from error
+            print(
+                f"Fabric API GET {url} timed out; retrying read "
+                f"({attempt + 1}/{attempts}).",
+                file=sys.stderr,
+                flush=True,
+            )
+            time.sleep(2 * attempt)
 
 
 def _header(headers: Any, name: str) -> str | None:
@@ -422,7 +445,7 @@ def main() -> int:
                 workspace_id, lakehouse_id = str(UUID(workspace_id)), str(UUID(lakehouse_id))
             except ValueError as error:
                 raise ValueError("FABRIC_WORKSPACE_ID 및 FABRIC_LAKEHOUSE_ID는 UUID여야 합니다.") from error
-            require_separate_identity()
+            require_fabric_identity()
             lakehouse_name = (
                 os.environ.get("FABRIC_LAKEHOUSE_NAME", "").strip() or env_config.DEFAULT_LAKEHOUSE_NAME
             )

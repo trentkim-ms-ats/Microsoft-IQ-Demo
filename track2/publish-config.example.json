@@ -1,20 +1,21 @@
 {
   "tenantId": "REPLACE_WITH_DEDICATED_DEMO_TENANT_ID",
   "publisherUpn": "REPLACE_WITH_LICENSED_PUBLISHER_UPN",
+  "queryUpn": "REPLACE_WITH_WORKIQ_DEMO_USER_UPN",
   "sharepoint": {
     "driveId": "REPLACE_WITH_DEDICATED_SHAREPOINT_LIBRARY_DRIVE_ID",
-    "aclFolders": {
-      "Workshop-Participants": "IQ-Workshop/Participants",
-      "Workshop-Leaders": "IQ-Workshop/Leaders",
-      "Workshop-Data-Stewards": "IQ-Workshop/Data-Stewards"
+    "folders": {
+      "General": "IQ-Workshop/Participants",
+      "Leadership": "IQ-Workshop/Leaders",
+      "DataQuality": "IQ-Workshop/Data-Stewards"
     }
   },
   "onedrive": {
     "driveId": "REPLACE_WITH_DEDICATED_DEMO_USER_DRIVE_ID",
-    "aclFolders": {
-      "Workshop-Participants": "IQ-Workshop/Participants",
-      "Workshop-Leaders": "IQ-Workshop/Leaders",
-      "Workshop-Data-Stewards": "IQ-Workshop/Data-Stewards"
+    "folders": {
+      "General": "IQ-Workshop/Participants",
+      "Leadership": "IQ-Workshop/Leaders",
+      "DataQuality": "IQ-Workshop/Data-Stewards"
     }
   },
   "teams": {

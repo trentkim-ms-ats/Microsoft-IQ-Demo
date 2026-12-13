@@ -1,10 +1,26 @@
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from decimal import Decimal
+from io import StringIO
+from unittest.mock import patch
 
 from tools import verify_fabric
 
 
 class VerifyFabricTests(unittest.TestCase):
+    def test_help_and_unknown_arguments_do_not_load_configuration_or_call_services(self):
+        for arguments, code, stream in (
+            (["--help"], 0, redirect_stdout), (["--unknown"], 2, redirect_stderr),
+        ):
+            with self.subTest(arguments=arguments), patch.object(
+                verify_fabric.env_config, "load_env"
+            ) as load, patch.object(verify_fabric, "verify") as verify, stream(StringIO()), \
+                    self.assertRaises(SystemExit) as result:
+                verify_fabric.main(arguments)
+            self.assertEqual(result.exception.code, code)
+            load.assert_not_called()
+            verify.assert_not_called()
+
     def test_metric_comparison_uses_segment_keys_nulls_and_numeric_precision(self):
         base = {"channel_name": "Web", "customer_tier": "Gold"}
         expected = [

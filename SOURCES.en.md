@@ -12,7 +12,9 @@
 
 Track1 includes the original 14 CSV files. Track2 includes the original content definitions and generated 60-item package: 15 SharePoint documents, 12 OneDrive documents, 15 Outlook messages, and 18 Teams threads/55 messages. They are source content for publishing to the configured demo tenant, not local demo results. Track2's uploader sends emails only to the publisher and posts as that account; it does not impersonate source roles or establish M365 ACLs.
 
-The English Word editions are translations for reading. They do not change the original files, publishing manifest, targets, or item counts.
+The English Word editions are translations for reading. Filenames, targets and item counts remain unchanged. After removing the access-control scenarios, bilingual Word audience labels became content collections and related sentences, mail and manifests were updated. The current package is an explicit adaptation, not a byte-identical upstream copy; integrity checks pin that adaptation. Existing remote publications and their receipts are never automatically changed.
+
+The original narratives contain figures and product/campaign/customer details that contradict the CSVs. Preserved bytes and upstream hashes establish provenance, not factual consistency. The publisher now applies the [`csv-reconciled-v1` correction layer](tools/m365_content.py), adding recalculated facts and a fictional-scenario notice while retaining filenames and item counts. See [Track 2](track2/README.en.md#word-document-languages) for corrected bilingual copies and safe migration of existing publications. The upstream-rights caveat also applies to corrected copies.
 
 ## Demo implementation
 

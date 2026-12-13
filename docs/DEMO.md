@@ -8,8 +8,8 @@
 
 1. [환경 설정](SETUP.md)과 [실행 검증](VALIDATION.md)을 마칩니다.
 2. Track 1 원본 CSV 14개가 데모 Lakehouse에 적재되고 SQL 엔드포인트에서 Q1–Q5가 실행되는지 확인합니다.
-3. 라이선스가 있는 게시자를 준비하고 Entra 앱을 등록한 뒤 해당 게시자에게만 동의를 부여합니다. 실제 적용 전에 Track 2 프로비저닝 및 게시 계획을 확인합니다. 선택적인 두 계정 검사에만 별도의 제한 계정을 준비합니다. [Track 2](../track2/README.md)를 참고하세요.
-4. 인덱싱 후 `python3 -m tools.verify_m365 --interactive`로 게시와 Q1–Q5를 확인합니다. 두 계정 검사에서만 제한 사용자의 접근을 검증합니다. Track 4에서는 네이티브 Work IQ 원천을 별도로 구성하고 지정한 Microsoft 365 사용자를 인증합니다.
+3. 라이선스가 있는 게시자를 준비하고 Entra 앱을 등록한 뒤 해당 게시자 동의를 승인합니다. 적용 전에 Track 2 프로비저닝·게시 계획을 검토합니다. 설정된 AdilE의 동의·샘플 공유는 [Track 2 위저드](../track2/README.md#3-게시-및-검색-검증)로 준비하며 추가 테스트 계정은 필요 없습니다.
+4. 인덱싱 후 `python3 -m tools.verify_m365 --interactive`로 게시와 Q1–Q5 검색을 확인합니다. 접근 제어 기능·차단·보안 트리밍 검증은 데모에 없습니다. Track 4는 네이티브 Work IQ 원천을 별도 구성하고 같은 데모 사용자를 인증합니다.
 5. Foundry Web Search와 모델 접근 권한을 설정하고 [Ontology와 Work IQ 전용 지식 베이스](../track4/README.md#configure-the-sources)를 준비합니다. Work IQ를 켜기 전에 Preview 거버넌스, 과금, 작업 실행 가능성을 검토하세요. 공개 검색 질의에는 내부 레코드 값을 넣지 않습니다.
 
 하나의 흐름으로 설명하려면 Q1을 사용하세요. 캠페인 결제 승인 지표를 비교하고 GraphModel 직접 질의와 결과 행을 확인합니다. Work IQ 원본 링크를 연 다음 Track 4의 Ontology 참조, 공개 결제 서비스 정보, 통합 답변을 봅니다. GQL 결과 행은 제한된 관계 예시이지 집계 지표가 아닙니다. Ontology 활동만으로 GQL 실행을 입증할 수 없습니다. 나머지 시나리오의 지표별 주의점은 [Track 1](../track1/README.md#metric-definitions-and-caveats)에 있습니다.
@@ -53,6 +53,8 @@ python3 -m tools.run_track4_demo
 
 `--preflight-only`는 기존 배포, 두 전용 지식 베이스, Fabric 대상의 메타데이터를 확인합니다. `ready`는 사용자 로그인, 검색, SQL/GQL 실행, Web Search 또는 추론을 증명하지 않습니다. Work IQ Preview 승인 후 시나리오를 실행하면 M365 사용자를 따로 인증하고, 다섯 가지 근거가 모두 검증된 경우에만 답변을 합성합니다. 한 시나리오만 실행하려면 `--scenario Q1`을 사용합니다.
 
+최종 출력은 자유 서술이 아니라 [강화한 응답 계약](../track4/contracts.md)에 따라 검증된 SQL 행과 원천별 원문 발췌를 보여줍니다. 선택한 행의 모든 값과 인용 발췌를 검사하며 임의 계산·인과 결론은 렌더링하지 않습니다. 발췌 자체의 진실성과 질문 관련성은 원본 자료로 검토하세요. 새 계정 준비에는 [전체 설정 실행기](SETUP.md#scripted-new-account-setup)를 사용합니다.
+
 Track 4는 `outputs/track4/<UTC-run-id>/`에 `demo.json`과 `demo.md`를 쓰고 `blocked` 또는 `incomplete`이면 0이 아닌 코드로 종료합니다. 추론은 HTTP 429/503에서 최대 두 번 재시도하며, 한 번에 최대 30초를 기다립니다(프로비저닝 모드의 HTTP 429는 최대 120초). 프로비저닝 모드의 초기 추론 접근 확인은 역할 전파를 위해 일부 권한 오류에서 최대 90초까지 재시도합니다. 다른 구성 오류는 해결한 후 다시 실행합니다. 현재 실행에서 조회하고 검토한 근거만 시연하세요.
 
 ### Track 3 실행 후 Track 4 실행
@@ -76,3 +78,5 @@ Track 3 전용 배포를 사용하면서 Track 4는 환경에 설정된 대상�
 ## 시연 후 정리
 
 보존 규칙에 따라 이번 시연을 위해 만든 콘텐츠와 권한만 제거합니다. 테스트 토큰은 폐기하고 사용하지 않는 Foundry/Fabric 리소스는 중지합니다.
+
+`python3 -m tools.demo_environment inventory`로 로컬 상태 기반 정리 점검표를 확인하세요. 이 명령은 소유권을 확인하거나 리소스를 삭제하지 않습니다.

@@ -1,5 +1,6 @@
 import os
 import unittest
+from dataclasses import replace
 from unittest.mock import Mock, patch
 
 from tools import live_demo, provision_foundry_iq as provision
@@ -24,6 +25,72 @@ ENV = {
 
 
 class ProvisionFoundryIQTests(unittest.TestCase):
+    def test_unified_provisioning_creates_three_sources_then_one_new_base(self):
+        target = replace(self.target, unified_kb="all-iq-kb", web_source="web-source")
+        with (
+            patch.dict(os.environ, {"IQ_WORKIQ_PREVIEW_ACK": "acknowledged", "IQ_M365_TENANT_ID": TENANT}),
+            patch.object(provision.foundry_ontology, "_token", return_value="token"),
+            patch.object(provision, "_ensure_definition", return_value=True) as ensure,
+        ):
+            approved = Mock(tenant=TENANT, endpoint=target.endpoint, knowledge_base="all-iq-kb",
+                            source=target.workiq_source, app_id=SUB)
+            status = provision.ensure_unified(target, self.identity, self.model, approved, PRINCIPAL)
+        self.assertEqual(status, "applied")
+        self.assertEqual([row.args[1] for row in ensure.call_args_list],
+                         ["knowledgesources", "knowledgesources", "knowledgesources", "knowledgebases"])
+        definitions = [row.args[2] for row in ensure.call_args_list]
+        self.assertEqual([row["kind"] for row in definitions[:3]], ["fabricOntology", "workIQ", "web"])
+        self.assertEqual(definitions[-1]["name"], "all-iq-kb")
+        self.assertEqual(definitions[-1]["knowledgeSources"],
+                         [{"name": "ontology-source"}, {"name": "workiq-source"}, {"name": "web-source"}])
+        self.assertEqual(definitions[2]["webParameters"], {"domains": None})
+        self.assertNotIn("workiq-kb", [row["name"] for row in definitions])
+
+    def test_unified_target_refuses_reusing_legacy_base_or_source_names(self):
+        for update in (
+            {"FOUNDRY_IQ_UNIFIED_KNOWLEDGE_BASE": "ontology-kb", "FOUNDRY_IQ_WEB_SOURCE": "web"},
+            {"FOUNDRY_IQ_UNIFIED_KNOWLEDGE_BASE": "unified-kb", "FOUNDRY_IQ_WEB_SOURCE": "workiq-source"},
+        ):
+            with patch.dict(os.environ, ENV | update, clear=True), self.assertRaises(ValueError):
+                provision.Target.from_environment()
+
+    def test_unified_search_rejects_another_tenant_before_token_or_resource_calls(self):
+        target = replace(self.target, unified_kb="unified-kb", web_source="web-source")
+        with (
+            patch.dict(os.environ, {"IQ_M365_TENANT_ID": M365}),
+            patch.object(live_demo, "_json_request") as request,
+            self.assertRaisesRegex(ValueError, "no cross-tenant"),
+        ):
+            provision.provision_search(target, self.identity)
+        self.identity.token.assert_not_called()
+        request.assert_not_called()
+
+    def test_unified_target_needs_no_unused_dedicated_base_names(self):
+        settings = {key: value for key, value in ENV.items()
+                    if key not in {"FOUNDRY_IQ_KNOWLEDGE_BASE", "FOUNDRY_IQ_WORKIQ_KNOWLEDGE_BASE"}}
+        settings.update(FOUNDRY_IQ_UNIFIED_KNOWLEDGE_BASE="unified-kb", FOUNDRY_IQ_WEB_SOURCE="web-source")
+        with patch.dict(os.environ, settings, clear=True):
+            target = provision.Target.from_environment()
+            _, bases = provision.knowledge_definitions(target, self.model, TENANT, SUB, PRINCIPAL)
+        self.assertEqual([base["name"] for base in bases], ["unified-kb"])
+
+    def test_split_target_never_inherits_a_answer_account_or_subscription(self):
+        settings = ENV | {
+            "IQ_SEARCH_USE_FABRIC_IDENTITY": "true", "IQ_SEARCH_SUBSCRIPTION": M365,
+            "IQ_SEARCH_RESOURCE_GROUP": "search-rg", "IQ_KB_MODEL_RESOURCE_GROUP": "planner-rg",
+            "IQ_KB_MODEL_ACCOUNT": "planner-b",
+        }
+        with patch.dict(os.environ, settings, clear=True):
+            target = provision.Target.from_environment()
+            self.assertEqual((target.subscription, target.model_subscription), (M365, M365))
+            self.assertEqual((target.model_group, target.account), ("planner-rg", "planner-b"))
+            self.assertEqual(os.environ["AZURE_OPENAI_SUBSCRIPTION"], SUB)
+            self.assertEqual(os.environ["AZURE_AI_ACCOUNT_NAME"], "demo-model")
+            for key in ("IQ_SEARCH_SUBSCRIPTION", "IQ_KB_MODEL_RESOURCE_GROUP", "IQ_KB_MODEL_ACCOUNT"):
+                with self.subTest(key=key), patch.dict(os.environ, {key: ""}):
+                    with self.assertRaisesRegex(ValueError, key):
+                        provision.Target.from_environment()
+
     def setUp(self):
         with patch.dict(os.environ, ENV, clear=True):
             self.target = provision.Target.from_environment()
@@ -102,6 +169,27 @@ class ProvisionFoundryIQTests(unittest.TestCase):
         self.assertEqual(request.call_args_list[0].kwargs["extra_headers"]["If-None-Match"], "*")
         self.assertEqual(request.call_args_list[1].kwargs["method"] if "method" in request.call_args_list[1].kwargs else "GET", "GET")
 
+    def test_web_readback_can_omit_null_domains_without_overwriting(self):
+        body = {"name": "web-source", "kind": "web", "webParameters": {"domains": None}}
+        actual = body | {"webParameters": {}}
+        with patch.object(provision, "_optional", return_value=actual), \
+             patch.object(live_demo, "_json_request") as request:
+            self.assertFalse(provision._ensure_definition(self.target.endpoint, "knowledgesources", body, "token"))
+        request.assert_not_called()
+        self.assertEqual(actual["webParameters"], {})
+
+    def test_web_readback_rejects_restrictions_or_unexpected_parameters(self):
+        body = {"name": "web-source", "kind": "web", "webParameters": {"domains": None}}
+        for parameters in (None, [], {"domains": {}}, {"domains": []},
+                           {"domains": {"allowedDomains": [{"address": "example.com"}]}},
+                           {"otherSetting": True}):
+            with self.subTest(parameters=parameters), \
+                 patch.object(provision, "_optional", return_value=body | {"webParameters": parameters}), \
+                 patch.object(live_demo, "_json_request") as request:
+                with self.assertRaisesRegex(ValueError, "refusing to overwrite"):
+                    provision._ensure_definition(self.target.endpoint, "knowledgesources", body, "token")
+                request.assert_not_called()
+
     def test_service_rejects_unmanaged_existing_resources(self):
         self.assertEqual(provision._verify_service(self.target, self.service), PRINCIPAL)
         for change in (
@@ -112,15 +200,36 @@ class ProvisionFoundryIQTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaisesRegex(ValueError, "refusing"):
                 provision._verify_service(self.target, self.service | change)
 
-    def test_workiq_ack_and_wrong_tenant_fail_before_network(self):
+    def test_single_tenant_workiq_still_requires_ack_and_pinned_app(self):
         with patch.dict(os.environ, {"IQ_M365_TENANT_ID": TENANT}, clear=True), \
              patch.object(live_demo, "_json_request") as request:
             with self.assertRaisesRegex(ValueError, "governance"):
                 provision.provision_knowledge(self.target, self.identity)
             os.environ["IQ_WORKIQ_PREVIEW_ACK"] = "acknowledged"
-            with self.assertRaisesRegex(ValueError, "separately"):
+            self.assertEqual(provision.workiq_tenant(self.identity), TENANT)
+            with self.assertRaisesRegex(ValueError, "IQ_WORKIQ_APP_ID"):
                 provision.provision_knowledge(self.target, self.identity)
             request.assert_not_called()
+
+    def test_single_tenant_knowledge_setup_pins_app_tenant_and_separates_sources(self):
+        settings = {
+            "IQ_M365_TENANT_ID": TENANT, "IQ_WORKIQ_PREVIEW_ACK": "acknowledged",
+            "IQ_WORKIQ_APP_ID": SUB, "IQ_WORKIQ_FEDERATED_CREDENTIAL_ID": PRINCIPAL,
+        }
+        with (
+            patch.dict(os.environ, settings, clear=True),
+            patch.object(provision, "verify_knowledge_service", return_value=(PRINCIPAL, self.model)),
+            patch.object(provision.foundry_ontology, "_token", return_value="token"),
+            patch.object(provision, "_ensure_definition") as ensure,
+        ):
+            result = provision.provision_knowledge(self.target, self.identity)
+        definitions = [call.args[2] for call in ensure.call_args_list]
+        self.assertEqual(definitions[1]["workIQParameters"]["entraAppAuthentication"], {
+            "applicationId": SUB, "federatedCredentialId": PRINCIPAL, "tenantId": TENANT,
+        })
+        self.assertEqual(definitions[2]["knowledgeSources"], [{"name": "ontology-source"}])
+        self.assertEqual(definitions[3]["knowledgeSources"], [{"name": "workiq-source"}])
+        self.assertEqual(result["knowledgeBases"], ["ontology-kb", "workiq-kb"])
 
     def test_model_must_be_supported_and_ready(self):
         account = {"properties": {"customSubDomainName": "demo-model"}}
@@ -143,10 +252,24 @@ class ProvisionFoundryIQTests(unittest.TestCase):
         with patch.object(provision.auth, "cli_json", side_effect=[[], created, [existing]]) as cli:
             provision._ensure_role(self.target, self.target.search_id, PRINCIPAL, "Search Service Contributor", "User")
             self.assertEqual([call.args[2] for call in cli.call_args_list], ["list", "create", "list"])
+            for call in cli.call_args_list:
+                self.assertIn("--assignee-object-id", call.args)
+                self.assertNotIn("--assignee", call.args)
         inherited = existing | {"scope": self.target.group_id}
         with patch.object(provision.auth, "cli_json", side_effect=[[], created, [inherited]]):
             with self.assertRaisesRegex(ValueError, "did not confirm"):
                 provision._ensure_role(self.target, self.target.search_id, PRINCIPAL, "Search Service Contributor", "User")
+
+    def test_search_role_uses_selected_cache_without_switching_a(self):
+        existing = {"scope": self.target.search_id, "principalId": PRINCIPAL,
+                    "roleDefinitionName": "Search Service Contributor"}
+        identity = provision.auth.AzureDemoIdentity(TENANT, "fabric@example.test", "/private/fabric-cache")
+        with patch.dict(os.environ, {"AZURE_CONFIG_DIR": "/private/answer-cache"}, clear=True), patch.object(
+            provision.auth, "cli_json", return_value=[existing]
+        ) as cli:
+            provision._ensure_role(self.target, self.target.search_id, PRINCIPAL, "Search Service Contributor", "User", identity)
+            self.assertEqual(cli.call_args.kwargs["env"]["AZURE_CONFIG_DIR"], "/private/fabric-cache")
+            self.assertEqual(os.environ["AZURE_CONFIG_DIR"], "/private/answer-cache")
 
     def test_create_and_reuse_search_without_overwriting_existing_service(self):
         service = self.service | {"location": "East US"}

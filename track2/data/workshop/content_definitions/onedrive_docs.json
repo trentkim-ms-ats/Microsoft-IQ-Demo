@@ -11,7 +11,7 @@
       "CRM 리드"
     ],
     "status": "Final",
-    "acl": "Workshop-Participants",
+    "collection": "General",
     "keywords": [
       "Platinum",
       "DailyTee Cotton",
@@ -59,7 +59,7 @@
       "결제 플랫폼 리드"
     ],
     "status": "Final",
-    "acl": "Workshop-Participants",
+    "collection": "General",
     "keywords": [
       "AeroPhone X",
       "RetrySuccess",
@@ -106,7 +106,7 @@
       "재고 운영 리드"
     ],
     "status": "Final",
-    "acl": "Workshop-Participants",
+    "collection": "General",
     "keywords": [
       "AeroPhone X",
       "SmartWatch Pro",
@@ -154,7 +154,7 @@
       "그로스 분석가"
     ],
     "status": "Draft",
-    "acl": "Workshop-Participants",
+    "collection": "General",
     "keywords": [
       "SummerPush",
       "FlashWeek",
@@ -202,7 +202,7 @@
       "CS 티어2 리드"
     ],
     "status": "Final",
-    "acl": "Workshop-Participants",
+    "collection": "General",
     "keywords": [
       "NotAsDescribed",
       "LateDelivery",
@@ -248,8 +248,8 @@
       "임채원",
       "데이터 품질 리드"
     ],
-    "status": "Restricted",
-    "acl": "Workshop-Data-Stewards",
+    "status": "Reviewed",
+    "collection": "DataQuality",
     "keywords": [
       "PAY90001",
       "T90001",
@@ -297,7 +297,7 @@
       "CDO"
     ],
     "status": "Template",
-    "acl": "Workshop-Participants",
+    "collection": "General",
     "keywords": [
       "정형 지표",
       "M365 근거",
@@ -344,7 +344,7 @@
       "마케팅 리드"
     ],
     "status": "Final",
-    "acl": "Workshop-Leaders",
+    "collection": "Leadership",
     "keywords": [
       "BackToSchool",
       "OnlineMall",
@@ -369,7 +369,7 @@
       [
         "조건",
         [
-          "결제 Failed/RetrySuccess 분리 보고, 핵심 상품 재고 갱신, CS 안내문 승인, ACL 점검 완료가 필요하다."
+          "결제 Failed/RetrySuccess 분리 보고, 핵심 상품 재고 갱신, CS 안내문 승인이 필요하다."
         ]
       ],
       [
@@ -392,7 +392,7 @@
       "재무 분석 리드"
     ],
     "status": "Final",
-    "acl": "Workshop-Participants",
+    "collection": "General",
     "keywords": [
       "FlashWeek",
       "Percent",
@@ -440,7 +440,7 @@
       "CDO"
     ],
     "status": "Draft",
-    "acl": "Workshop-Participants",
+    "collection": "General",
     "keywords": [
       "FabricIQ",
       "WorkIQ",
@@ -489,7 +489,7 @@
       "CRM 리드"
     ],
     "status": "Final",
-    "acl": "Workshop-Participants",
+    "collection": "General",
     "keywords": [
       "Platinum",
       "Gold",
@@ -545,7 +545,7 @@
       "마케팅 리드"
     ],
     "status": "Draft",
-    "acl": "Workshop-Participants",
+    "collection": "General",
     "keywords": [
       "ComfyChair Home",
       "DailyTee Cotton",

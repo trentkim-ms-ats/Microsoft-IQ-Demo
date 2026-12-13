@@ -13,7 +13,7 @@
       "CA00001",
       "전환율"
     ],
-    "acl": "Workshop-Participants",
+    "collection": "General",
     "status": "Final",
     "qualityFlags": []
   },
@@ -31,7 +31,7 @@
       "RetrySuccess",
       "전환율"
     ],
-    "acl": "Workshop-Participants",
+    "collection": "General",
     "status": "Final",
     "qualityFlags": []
   },
@@ -49,7 +49,7 @@
       "CA00002",
       "AeroPhone X"
     ],
-    "acl": "Workshop-Participants",
+    "collection": "General",
     "status": "Final",
     "qualityFlags": []
   },
@@ -67,7 +67,7 @@
       "MobileApp",
       "CA00003"
     ],
-    "acl": "Workshop-Participants",
+    "collection": "General",
     "status": "Final",
     "qualityFlags": []
   },
@@ -85,7 +85,7 @@
       "마진",
       "CA00004"
     ],
-    "acl": "Workshop-Participants",
+    "collection": "General",
     "status": "Final",
     "qualityFlags": []
   },
@@ -103,7 +103,7 @@
       "Platinum",
       "반품률"
     ],
-    "acl": "Workshop-Participants",
+    "collection": "General",
     "status": "Draft",
     "qualityFlags": [
       "draft"
@@ -123,7 +123,7 @@
       "O09003",
       "SH09003"
     ],
-    "acl": "Workshop-Participants",
+    "collection": "General",
     "status": "Final",
     "qualityFlags": []
   },
@@ -142,7 +142,7 @@
       "BOGO",
       "FlashWeek"
     ],
-    "acl": "Workshop-Participants",
+    "collection": "General",
     "status": "Final",
     "qualityFlags": []
   },
@@ -160,7 +160,7 @@
       "OfflineStore",
       "NotAsDescribed"
     ],
-    "acl": "Workshop-Participants",
+    "collection": "General",
     "status": "Final",
     "qualityFlags": []
   },
@@ -178,7 +178,7 @@
       "PAY00019",
       "AeroPhone X"
     ],
-    "acl": "Workshop-Participants",
+    "collection": "General",
     "status": "Final",
     "qualityFlags": []
   },
@@ -197,10 +197,10 @@
       "O00007",
       "O00600"
     ],
-    "acl": "Workshop-Data-Stewards",
-    "status": "Restricted",
+    "collection": "DataQuality",
+    "status": "Reviewed",
     "qualityFlags": [
-      "restricted"
+      "reviewed"
     ]
   },
   {
@@ -217,7 +217,7 @@
       "SmartWatch Pro",
       "UltraBook 15"
     ],
-    "acl": "Workshop-Leaders",
+    "collection": "Leadership",
     "status": "Final",
     "qualityFlags": []
   },
@@ -237,7 +237,7 @@
       "Silver",
       "Bronze"
     ],
-    "acl": "Workshop-Participants",
+    "collection": "General",
     "status": "Final",
     "qualityFlags": []
   },
@@ -255,7 +255,7 @@
       "BackToSchool",
       "SummerPush"
     ],
-    "acl": "Workshop-Participants",
+    "collection": "General",
     "status": "Final",
     "qualityFlags": []
   },
@@ -273,7 +273,7 @@
       "SizeIssue",
       "Silver"
     ],
-    "acl": "Workshop-Participants",
+    "collection": "General",
     "status": "Final",
     "qualityFlags": []
   },
@@ -291,7 +291,7 @@
       "NotAsDescribed",
       "VIPRetention"
     ],
-    "acl": "Workshop-Participants",
+    "collection": "General",
     "status": "Final",
     "qualityFlags": []
   },
@@ -309,7 +309,7 @@
       "SummerPush",
       "PAY00019"
     ],
-    "acl": "Workshop-Participants",
+    "collection": "General",
     "status": "Final",
     "qualityFlags": []
   },
@@ -327,7 +327,7 @@
       "UltraBook 15",
       "배송 지연"
     ],
-    "acl": "Workshop-Participants",
+    "collection": "General",
     "status": "Final",
     "qualityFlags": []
   },
@@ -345,7 +345,7 @@
       "BackToSchool",
       "전환율"
     ],
-    "acl": "Workshop-Participants",
+    "collection": "General",
     "status": "Draft",
     "qualityFlags": [
       "draft"
@@ -365,7 +365,7 @@
       "MobileApp",
       "OfflineStore"
     ],
-    "acl": "Workshop-Participants",
+    "collection": "General",
     "status": "Final",
     "qualityFlags": []
   },
@@ -383,10 +383,10 @@
       "SH00001",
       "RetrySuccess"
     ],
-    "acl": "Workshop-Data-Stewards",
-    "status": "Restricted",
+    "collection": "DataQuality",
+    "status": "Reviewed",
     "qualityFlags": [
-      "restricted"
+      "reviewed"
     ]
   },
   {
@@ -403,7 +403,7 @@
       "원본 링크",
       "조치안"
     ],
-    "acl": "Workshop-Participants",
+    "collection": "General",
     "status": "Template",
     "qualityFlags": []
   },
@@ -421,7 +421,7 @@
       "AeroPhone X",
       "Go/No-Go"
     ],
-    "acl": "Workshop-Leaders",
+    "collection": "Leadership",
     "status": "Final",
     "qualityFlags": []
   },
@@ -439,7 +439,7 @@
       "Bundle",
       "마진"
     ],
-    "acl": "Workshop-Participants",
+    "collection": "General",
     "status": "Final",
     "qualityFlags": []
   },
@@ -457,7 +457,7 @@
       "BackToSchool",
       "원본 링크"
     ],
-    "acl": "Workshop-Participants",
+    "collection": "General",
     "status": "Draft",
     "qualityFlags": [
       "draft"
@@ -478,7 +478,7 @@
       "Bronze",
       "VIPRetention"
     ],
-    "acl": "Workshop-Participants",
+    "collection": "General",
     "status": "Final",
     "qualityFlags": []
   },
@@ -496,7 +496,7 @@
       "BackToSchool",
       "번들"
     ],
-    "acl": "Workshop-Participants",
+    "collection": "General",
     "status": "Draft",
     "qualityFlags": [
       "draft"
@@ -515,7 +515,7 @@
       "결제 실패",
       "전환율"
     ],
-    "acl": "Message recipients",
+    "collection": "Message recipients",
     "status": "Original",
     "qualityFlags": []
   },
@@ -532,7 +532,7 @@
       "RetrySuccess",
       "PAY00019"
     ],
-    "acl": "Message recipients",
+    "collection": "Message recipients",
     "status": "Reply",
     "qualityFlags": []
   },
@@ -549,7 +549,7 @@
       "결제 실패",
       "RetrySuccess"
     ],
-    "acl": "Message recipients",
+    "collection": "Message recipients",
     "status": "Original",
     "qualityFlags": []
   },
@@ -566,7 +566,7 @@
       "Platinum",
       "DailyTee Cotton"
     ],
-    "acl": "Message recipients",
+    "collection": "Message recipients",
     "status": "Original",
     "qualityFlags": []
   },
@@ -583,7 +583,7 @@
       "SmartWatch Pro",
       "UltraBook 15"
     ],
-    "acl": "Message recipients",
+    "collection": "Message recipients",
     "status": "Original",
     "qualityFlags": []
   },
@@ -601,7 +601,7 @@
       "SH09003",
       "배송 지연"
     ],
-    "acl": "Message recipients",
+    "collection": "Message recipients",
     "status": "Reply",
     "qualityFlags": []
   },
@@ -619,7 +619,7 @@
       "MobileApp",
       "OfflineStore"
     ],
-    "acl": "Message recipients",
+    "collection": "Message recipients",
     "status": "Original",
     "qualityFlags": []
   },
@@ -636,7 +636,7 @@
       "Percent",
       "PR00050"
     ],
-    "acl": "Message recipients",
+    "collection": "Message recipients",
     "status": "Original",
     "qualityFlags": []
   },
@@ -654,7 +654,7 @@
       "SH00001",
       "O00007"
     ],
-    "acl": "Message recipients",
+    "collection": "Message recipients",
     "status": "Original",
     "qualityFlags": []
   },
@@ -671,7 +671,7 @@
       "OnlineMall",
       "Go/No-Go"
     ],
-    "acl": "Message recipients",
+    "collection": "Message recipients",
     "status": "Original",
     "qualityFlags": []
   },
@@ -688,7 +688,7 @@
       "S09003",
       "O09003"
     ],
-    "acl": "Message recipients",
+    "collection": "Message recipients",
     "status": "Original",
     "qualityFlags": []
   },
@@ -706,7 +706,7 @@
       "SmartWatch Pro",
       "UltraBook 15"
     ],
-    "acl": "Message recipients",
+    "collection": "Message recipients",
     "status": "Reply",
     "qualityFlags": []
   },
@@ -726,7 +726,7 @@
       "Silver",
       "Bronze"
     ],
-    "acl": "Message recipients",
+    "collection": "Message recipients",
     "status": "Original",
     "qualityFlags": []
   },
@@ -744,7 +744,7 @@
       "VIPRetention",
       "NotAsDescribed"
     ],
-    "acl": "Message recipients",
+    "collection": "Message recipients",
     "status": "Reply",
     "qualityFlags": []
   },
@@ -762,7 +762,7 @@
       "BackToSchool",
       "번들"
     ],
-    "acl": "Message recipients",
+    "collection": "Message recipients",
     "status": "Original",
     "qualityFlags": []
   },
@@ -780,7 +780,7 @@
       "SH09001",
       "T09001"
     ],
-    "acl": "Team channel: cs-tier2",
+    "collection": "Team channel: cs-tier2",
     "status": "3 messages",
     "qualityFlags": []
   },
@@ -798,7 +798,7 @@
       "SH09002",
       "T09002"
     ],
-    "acl": "Team channel: cs-tier2",
+    "collection": "Team channel: cs-tier2",
     "status": "3 messages",
     "qualityFlags": []
   },
@@ -816,7 +816,7 @@
       "SH09003",
       "T09003"
     ],
-    "acl": "Team channel: logistics",
+    "collection": "Team channel: logistics",
     "status": "3 messages",
     "qualityFlags": []
   },
@@ -833,7 +833,7 @@
       "SmartWatch Pro",
       "UltraBook 15"
     ],
-    "acl": "Team channel: inventory",
+    "collection": "Team channel: inventory",
     "status": "3 messages",
     "qualityFlags": []
   },
@@ -850,7 +850,7 @@
       "Failed",
       "PAY00019"
     ],
-    "acl": "Team channel: payments",
+    "collection": "Team channel: payments",
     "status": "3 messages",
     "qualityFlags": []
   },
@@ -867,7 +867,7 @@
       "전환율",
       "결제 실패"
     ],
-    "acl": "Team channel: campaign-ops",
+    "collection": "Team channel: campaign-ops",
     "status": "3 messages",
     "qualityFlags": []
   },
@@ -884,7 +884,7 @@
       "OnlineMall",
       "Go/No-Go"
     ],
-    "acl": "Team channel: campaign-ops",
+    "collection": "Team channel: campaign-ops",
     "status": "4 messages",
     "qualityFlags": []
   },
@@ -902,7 +902,7 @@
       "Bundle",
       "PR00050"
     ],
-    "acl": "Team channel: campaign-ops",
+    "collection": "Team channel: campaign-ops",
     "status": "3 messages",
     "qualityFlags": []
   },
@@ -919,7 +919,7 @@
       "DailyTee Cotton",
       "Platinum"
     ],
-    "acl": "Team channel: cs-tier2",
+    "collection": "Team channel: cs-tier2",
     "status": "3 messages",
     "qualityFlags": []
   },
@@ -936,7 +936,7 @@
       "T90001",
       "SH00001"
     ],
-    "acl": "Team channel: data-quality",
+    "collection": "Team channel: data-quality",
     "status": "3 messages",
     "qualityFlags": []
   },
@@ -953,7 +953,7 @@
       "O00600",
       "gross_amount"
     ],
-    "acl": "Team channel: data-quality",
+    "collection": "Team channel: data-quality",
     "status": "3 messages",
     "qualityFlags": []
   },
@@ -971,7 +971,7 @@
       "RetrySuccess",
       "InTransit"
     ],
-    "acl": "Team channel: data-quality",
+    "collection": "Team channel: data-quality",
     "status": "3 messages",
     "qualityFlags": []
   },
@@ -988,7 +988,7 @@
       "WorkIQ",
       "원본 링크"
     ],
-    "acl": "Team channel: leadership-briefing",
+    "collection": "Team channel: leadership-briefing",
     "status": "3 messages",
     "qualityFlags": []
   },
@@ -1005,7 +1005,7 @@
       "AeroPhone X",
       "조건부 Go"
     ],
-    "acl": "Team channel: leadership-briefing",
+    "collection": "Team channel: leadership-briefing",
     "status": "3 messages",
     "qualityFlags": []
   },
@@ -1022,7 +1022,7 @@
       "AeroPhone X",
       "표기 정규화"
     ],
-    "acl": "Team channel: cs-tier2",
+    "collection": "Team channel: cs-tier2",
     "status": "3 messages",
     "qualityFlags": [
       "intentional-alias"
@@ -1043,7 +1043,7 @@
       "SizeIssue",
       "NotAsDescribed"
     ],
-    "acl": "Team channel: cs-tier2",
+    "collection": "Team channel: cs-tier2",
     "status": "3 messages",
     "qualityFlags": []
   },
@@ -1060,7 +1060,7 @@
       "DailyTee Cotton",
       "BackToSchool"
     ],
-    "acl": "Team channel: inventory",
+    "collection": "Team channel: inventory",
     "status": "3 messages",
     "qualityFlags": []
   },
@@ -1078,7 +1078,7 @@
       "취소",
       "배송 지연"
     ],
-    "acl": "Team channel: campaign-ops",
+    "collection": "Team channel: campaign-ops",
     "status": "3 messages",
     "qualityFlags": []
   }

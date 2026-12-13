@@ -17,8 +17,10 @@ DEFAULT_LAKEHOUSE_NAME = "IQ_Workshop_Lakehouse"
 
 # Only configuration used by the demo is accepted; credentials are deliberately excluded.
 CONFIG_KEYS = frozenset({
+    "IQ_DEPLOYMENT_MODE", "IQ_MSAL_CACHE_DIR",
     "AZURE_CONFIG_DIR",
     "IQ_AZURE_TENANT_ID", "IQ_AZURE_ACCOUNT",
+    "IQ_FABRIC_TENANT_ID", "IQ_FABRIC_ACCOUNT", "IQ_FABRIC_AZURE_CONFIG_DIR",
     "IQ_M365_TENANT_ID", "IQ_M365_ACCOUNT", "IQ_M365_AZURE_CONFIG_DIR",
     "IQ_M365_ADMIN_ACCOUNT", "IQ_M365_ADMIN_AZURE_CONFIG_DIR",
     "AZURE_OPENAI_SUBSCRIPTION", "AZURE_RESOURCE_GROUP", "AZURE_AI_ACCOUNT_NAME",
@@ -26,17 +28,35 @@ CONFIG_KEYS = frozenset({
     "IQ_TRACK3_RESOURCE_GROUP", "IQ_TRACK3_ACCOUNT",
     "FABRIC_WORKSPACE_ID", "FABRIC_LAKEHOUSE_NAME", "FABRIC_LAKEHOUSE_ID",
     "FABRIC_ONTOLOGY_ID", "FABRIC_GRAPH_MODEL_ID", "FABRIC_SQL_SERVER", "FABRIC_SQL_DATABASE",
+    "IQ_FABRIC_SUBSCRIPTION", "IQ_FABRIC_RESOURCE_GROUP", "IQ_FABRIC_CAPACITY_NAME",
+    "IQ_FABRIC_LOCATION", "IQ_FABRIC_CAPACITY_ID", "IQ_FABRIC_WORKSPACE_NAME",
+    "IQ_FABRIC_WORKSPACE_PENDING",
     "FOUNDRY_IQ_SEARCH_ENDPOINT", "FOUNDRY_IQ_KNOWLEDGE_BASE", "FOUNDRY_IQ_ONTOLOGY_SOURCE",
     "FOUNDRY_IQ_WORKIQ_KNOWLEDGE_BASE", "FOUNDRY_IQ_WORKIQ_SOURCE",
+    "FOUNDRY_IQ_UNIFIED_KNOWLEDGE_BASE", "FOUNDRY_IQ_WEB_SOURCE",
+    "FOUNDRY_PROJECT_ENDPOINT", "FOUNDRY_PROJECT_RESOURCE_ID", "FOUNDRY_AGENT_NAME", "FOUNDRY_AGENT_VERSION",
+    "FOUNDRY_MCP_ENDPOINT", "FOUNDRY_MCP_CONNECTION", "FOUNDRY_MCP_TRANSPORT",
+    "IQ_TRACK4_MCP_APP_ID", "IQ_TRACK4_MCP_APP_OBJECT_ID",
+    "IQ_TRACK4_OAUTH_CLIENT_ID", "IQ_TRACK4_OAUTH_CLIENT_OBJECT_ID",
+    "IQ_TRACK4_MANAGED_IDENTITY_CLIENT_ID", "IQ_TRACK4_MANAGED_IDENTITY_RESOURCE_ID",
+    "IQ_TRACK4_MCP_RESOURCE_GROUP", "IQ_TRACK4_MCP_APP_NAME", "IQ_TRACK4_MCP_PLAN_NAME",
+    "FOUNDRY_IQ_AGENT_KNOWLEDGE_BASE", "FOUNDRY_IQ_SQL_SOURCE", "FOUNDRY_IQ_GRAPH_SOURCE",
+    "FABRIC_SQL_DATA_AGENT_ID", "FABRIC_GRAPH_DATA_AGENT_ID",
+    "FABRIC_SQL_DATA_AGENT_OPERATION_ID", "FABRIC_GRAPH_DATA_AGENT_OPERATION_ID",
+    "FABRIC_SQL_DATA_AGENT_INITIAL_PUBLISH",
     "IQ_WORKIQ_ACCOUNT", "IQ_WORKIQ_USER_OID", "IQ_WORKIQ_APP_ID", "IQ_WORKIQ_CLIENT_ID",
     "IQ_WORKIQ_PREVIEW_ACK",
+    "IQ_SEARCH_USE_FABRIC_IDENTITY", "IQ_SEARCH_SUBSCRIPTION",
     "IQ_SEARCH_RESOURCE_GROUP", "IQ_SEARCH_NAME", "IQ_SEARCH_LOCATION", "IQ_KB_MODEL_DEPLOYMENT",
     "IQ_KB_MODEL_SUBSCRIPTION", "IQ_KB_MODEL_RESOURCE_GROUP", "IQ_KB_MODEL_ACCOUNT",
-    "IQ_WORKIQ_FEDERATED_CREDENTIAL_ID", "IQ_SEARCH_PRINCIPAL_ID",
+    "IQ_WORKIQ_FEDERATED_CREDENTIAL_ID", "IQ_WORKIQ_FEDERATED_NAME", "IQ_SEARCH_PRINCIPAL_ID",
     "IQ_WORKIQ_API_OBJECT_ID", "IQ_WORKIQ_CLIENT_OBJECT_ID", "IQ_WORKIQ_ADMIN_ACCOUNT",
     "IQ_WORKIQ_PROVISIONING_CLIENT_ID", "IQ_WORKIQ_AZURE_CONFIG_DIR",
+    "IQ_WORKIQ_QUERY_AZURE_CONFIG_DIR",
     "IQ_WORKIQ_BILLING_GROUP_ID", "IQ_WORKIQ_BILLING_POLICY_ID",
+    "IQ_WORKIQ_BILLING_MODE", "IQ_WORKIQ_BILLING_REVIEW_SHA256",
     "IQ_WORKIQ_BILLING_CREATE_ID", "IQ_WORKIQ_BILLING_LINK_ID",
+    "IQ_WORKIQ_BILLING_GROUP_CREATE_ID",
     "IQ_WORKIQ_BILLING_SUBSCRIPTION_ID", "IQ_WORKIQ_BILLING_RESOURCE_GROUP",
     "IQ_WORKIQ_BILLING_REGION", "IQ_WORKIQ_MONTHLY_CREDITS",
 })
@@ -182,22 +202,30 @@ def _write_contents(file, content):
     file.truncate()
 
 
-def write_env_defaults(values, path=None, *, environ=None, fill_empty=False, match_existing=None):
+def write_env_defaults(values, path=None, *, environ=None, fill_empty=False, match_existing=None,
+                       replace_existing=None):
     """Write allowlisted non-secret settings; return the names written.
 
     Existing nonempty file values and all environment variables, including empty
     values, win. Empty file values also win unless fill_empty is true. Pass a
     snapshot taken before load_env as environ to distinguish process variables.
     If match_existing is set, abort the entire write if any of those settings
-    have a different nonempty value under the file lock. Never pass credentials
-    as values. This function does not modify environ.
+    have a different nonempty value under the file lock. replace_existing maps
+    explicitly replaceable keys to their exact previous values; any mismatch or
+    process override blocks the whole write. Never pass credentials as values.
+    This function does not modify environ.
     """
     path = DEFAULT_PATH if path is None else Path(path)
     environ = os.environ if environ is None else environ
     for key, value in values.items():
         if key not in CONFIG_KEYS or not _safe_value(value):
             raise EnvConfigError("Only non-secret allowlisted settings with single-line values can be written.")
-    if (fill_empty or match_existing is not None) and (fcntl is None or not hasattr(os, "O_NOFOLLOW")):
+    for key, previous in (replace_existing or {}).items():
+        if key not in values or not _safe_value(previous) or key in environ:
+            raise EnvConfigError("Replacement requires writable settings, a previous value, and no process override.")
+    if (fill_empty or match_existing is not None or replace_existing is not None) and (
+        fcntl is None or not hasattr(os, "O_NOFOLLOW")
+    ):
         raise EnvConfigError("Updating confirmed settings requires safe file locking and no-follow opens.")
     try:
         fd = _open(path, os.O_RDWR | os.O_CREAT)
@@ -206,6 +234,9 @@ def write_env_defaults(values, path=None, *, environ=None, fill_empty=False, mat
                 fcntl.flock(file.fileno(), fcntl.LOCK_EX)
             text = _read(file.fileno())
             existing = _parse(text)
+            for key, previous in (replace_existing or {}).items():
+                if existing.get(key, "") != previous:
+                    raise EnvConfigError(f"{key} changed during login; no settings were saved.")
             for key, value in (match_existing or {}).items():
                 if existing.get(key) and existing[key].casefold() != value.casefold():
                     raise EnvConfigError(f"{key} conflicts with the verified configuration; no settings were saved.")
@@ -213,9 +244,10 @@ def write_env_defaults(values, path=None, *, environ=None, fill_empty=False, mat
                 key for key, value in values.items()
                 if key not in environ and (
                     key not in existing or (fill_empty and existing[key] == "" and value != "")
+                    or (key in (replace_existing or {}) and existing[key] != value)
                 )
             )
-            if added and fill_empty:
+            if added and (fill_empty or replace_existing is not None):
                 replacements = {key: values[key] for key in added if key in existing}
                 content = _fill_empty(text, replacements)
                 missing = [key for key in added if key not in existing]

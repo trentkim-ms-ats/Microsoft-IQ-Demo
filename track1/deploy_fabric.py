@@ -20,7 +20,7 @@ if str(REPOSITORY_ROOT) not in sys.path:
 
 from track1 import upload_fabric_notebooks, workshop
 from tools import env_config
-from tools.azure_demo_auth import require_separate_identity, separate_identity
+from tools.azure_demo_auth import require_fabric_identity, fabric_identity
 from tools.demo_tls import create_https_context
 
 FABRIC_API = "https://api.fabric.microsoft.com/v1"
@@ -45,7 +45,7 @@ def _validate_uuid(value: str, label: str) -> str:
 
 
 def _get_token(resource: str) -> str:
-    identity = separate_identity()
+    identity = fabric_identity()
     if identity:
         return identity.token(resource=resource)
     try:
@@ -554,7 +554,7 @@ def main() -> int:
             workspace_id = os.environ.get("FABRIC_WORKSPACE_ID", "").strip()
             if not workspace_id:
                 parser.error("Set FABRIC_WORKSPACE_ID in .env or pass --workspace-id or --workspace-name.")
-            require_separate_identity()
+            require_fabric_identity()
             lakehouse_name = lakehouse_name or os.environ.get("FABRIC_LAKEHOUSE_NAME", "").strip()
             expected_lakehouse_id = os.environ.get("FABRIC_LAKEHOUSE_ID", "").strip() or None
         result = deploy(

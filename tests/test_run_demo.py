@@ -8,7 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from tools import check_demo, env_config, live_demo, run_demo
+from tools import browser_auth, check_demo, env_config, live_demo, run_demo
 from track1 import deploy_fabric, materialize_graph, upload_fabric_notebooks
 
 AZURE = "10000000-0000-0000-0000-000000000001"
@@ -31,6 +31,78 @@ class RunDemoTests(unittest.TestCase):
         stack.enter_context(patch.object(env_config, "DEFAULT_PATH", self.env))
         stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
         stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+
+    def test_planner_setup_uses_b_without_saving_or_retargeting_a_models(self):
+        settings = {
+            "IQ_SEARCH_USE_FABRIC_IDENTITY": "true", "IQ_SEARCH_SUBSCRIPTION": M365,
+            "IQ_KB_MODEL_RESOURCE_GROUP": "planner-group", "IQ_KB_MODEL_ACCOUNT": "planner-b",
+            "IQ_KB_MODEL_DEPLOYMENT": run_demo.models.DEFAULT_MODEL,
+            "AZURE_OPENAI_SUBSCRIPTION": AZURE, "AZURE_RESOURCE_GROUP": "answer-group",
+            "AZURE_AI_ACCOUNT_NAME": "answer-a", "IQ_TRACK3_RESOURCE_GROUP": "web-group",
+            "IQ_TRACK3_ACCOUNT": "web-a",
+        }
+        fabric = run_demo.auth.AzureDemoIdentity(M365, "fabric@example.test", str(self.root / "fabric-cache"))
+        with (
+            patch.dict(os.environ, settings),
+            patch.object(run_demo.auth, "require_search_identity", return_value=fabric),
+            patch.object(run_demo.auth, "require_separate_identity") as answer_identity,
+            patch.object(run_demo.models, "provision") as provision,
+            patch.object(env_config, "save_confirmed_defaults") as save,
+        ):
+            result = run_demo._setup_model("search-model", True, {})
+            target, identity = provision.call_args.args
+            self.assertEqual((target.subscription, target.group, target.account), (M365, "planner-group", "planner-b"))
+            self.assertEqual(target.config_dir, fabric.config_dir)
+            self.assertIs(identity, fabric)
+            self.assertEqual(result["target"]["subscription"], M365)
+            answer_identity.assert_not_called()
+            save.assert_not_called()
+            for key, value in settings.items():
+                self.assertEqual(os.environ[key], value)
+            provision.reset_mock()
+            run_demo._setup_model("search-model", False, {})
+            provision.assert_not_called()
+            answer_identity.return_value = run_demo.auth.AzureDemoIdentity(
+                AZURE, "answer@example.test", str(self.root / "answer-cache")
+            )
+            (self.root / "track3").mkdir()
+            with patch.object(run_demo, "ROOT", self.root):
+                for stage, group, account in (
+                    ("track3-model", "web-group", "web-a"), ("track4-model", "answer-group", "answer-a"),
+                ):
+                    run_demo._setup_model(stage, True, {})
+                    selected, selected_identity = provision.call_args.args
+                    self.assertEqual((selected.subscription, selected.group, selected.account), (AZURE, group, account))
+                    self.assertIs(selected_identity, answer_identity.return_value)
+
+    def test_shared_model_provisioner_keeps_all_arm_and_role_calls_in_the_selected_cache(self):
+        target = run_demo.models.Target(
+            M365, "planner-group", "planner-b", "eastus",
+            run_demo.models.DEFAULT_MODEL, run_demo.models.DEFAULT_VERSION, run_demo.models.DEFAULT_CAPACITY,
+        )
+        identity = run_demo.auth.AzureDemoIdentity(M365, "fabric@example.test", str(self.root / "fabric-cache"))
+        role = {
+            "scope": target.account_id, "principalId": WORKSPACE,
+            "roleDefinitionId": f"/roles/{run_demo.models.INFERENCE_ROLE}",
+        }
+        with (
+            patch.dict(os.environ, {"AZURE_CONFIG_DIR": "/private/answer-cache"}),
+            patch.object(run_demo.auth.AzureDemoIdentity, "token", return_value="token"),
+            patch.object(run_demo.auth, "token_claims", return_value={"oid": WORKSPACE}),
+            patch.object(run_demo.models, "check_capacity"),
+            patch.object(run_demo.models, "verify_account"),
+            patch.object(run_demo.models, "verify_deployment"),
+            patch.object(run_demo.auth, "cli_json", side_effect=[
+                {"state": "Enabled"}, "Registered", False, {"isSubdomainAvailable": True},
+                {}, {}, {}, [role],
+            ]) as cli,
+        ):
+            run_demo.models.provision(target, identity)
+            self.assertGreaterEqual(cli.call_count, 8)
+            for call in cli.call_args_list:
+                self.assertEqual(call.kwargs["env"]["AZURE_CONFIG_DIR"], identity.config_dir)
+                self.assertEqual(call.args[-2:], ("--subscription", M365))
+            self.assertEqual(os.environ["AZURE_CONFIG_DIR"], "/private/answer-cache")
 
     def test_setup_explains_stage_placeholder_without_loading_config(self):
         stderr = io.StringIO()
@@ -120,6 +192,23 @@ class RunDemoTests(unittest.TestCase):
                     command = setup.args[0]
                     self.assertEqual(command[command.index("--azure-config-dir") + 1], str(cache))
 
+    def test_fabric_relogin_preserves_azure_and_uses_the_dedicated_tenant_cache(self):
+        azure, _, _ = self._configure_logins()
+        cache = self.root / "fabric cli"
+        with self.env.open("a") as file:
+            file.write(f'IQ_FABRIC_TENANT_ID={WORKSPACE}\nIQ_FABRIC_ACCOUNT=fabric@example.com\n'
+                       f'IQ_FABRIC_AZURE_CONFIG_DIR="{cache}"\n')
+        profile = {"tenantId": WORKSPACE, "user": {"name": "fabric@example.com"}}
+        with patch.object(run_demo.subprocess, "run", side_effect=[
+            SimpleNamespace(returncode=0), SimpleNamespace(returncode=0, stdout=json.dumps(profile)),
+        ]) as az:
+            self.assertEqual(run_demo.main(["login", "fabric"]), 0)
+        login, verify = az.call_args_list
+        self.assertIn(WORKSPACE, login.args[0])
+        self.assertIn("--allow-no-subscriptions", login.args[0])
+        self.assertEqual(verify.kwargs["env"]["AZURE_CONFIG_DIR"], str(cache.resolve()))
+        self.assertEqual(os.environ["AZURE_CONFIG_DIR"], str(azure))
+
     def test_login_rejects_a_shared_cache_before_running_azure_cli(self):
         azure, _, _ = self._configure_logins()
         with (
@@ -192,7 +281,7 @@ class RunDemoTests(unittest.TestCase):
 
     def test_apply_shows_the_configured_tenant_and_passes_it_only_after_approval(self):
         self._configure_logins()
-        stage = ["setup", "m365-targets", "--apply", "--with-restricted-user"]
+        stage = ["setup", "m365-targets", "--apply"]
         stderr = io.StringIO()
         with (
             contextlib.redirect_stderr(stderr),
@@ -206,7 +295,6 @@ class RunDemoTests(unittest.TestCase):
             run.assert_called_once()
             command = run.call_args.args[0]
             self.assertEqual(command[-3:], ["--apply", "--confirm-tenant", M365])
-            self.assertNotIn("--publisher-only", command)
         self.assertIn(f"IQ_M365_TENANT_ID={M365}? [y/N]", stderr.getvalue())
 
     def test_apply_without_a_terminal_still_requires_an_explicit_tenant(self):
@@ -221,7 +309,7 @@ class RunDemoTests(unittest.TestCase):
 
     def test_wrong_tenant_blocks_setup_before_getting_credentials(self):
         self.env.write_text(f"IQ_AZURE_TENANT_ID={AZURE}\n", encoding="utf-8")
-        with patch.object(run_demo.auth, "require_separate_identity") as auth:
+        with patch.object(run_demo.auth, "require_fabric_identity") as auth:
             result = run_demo.main(["setup", "fabric", "--apply", "--confirm-tenant", M365])
         self.assertEqual(result, 1)
         auth.assert_not_called()
@@ -235,7 +323,7 @@ class RunDemoTests(unittest.TestCase):
         identity.token.side_effect = ("fabric-token", "storage-token")
         output = {"deployment": {"lakehouse": {"id": WORKSPACE}},
                   "graph": {"ontology_id": AZURE, "graph_model_id": M365}}
-        with patch.object(run_demo.auth, "require_separate_identity", return_value=identity), \
+        with patch.object(run_demo.auth, "require_fabric_identity", return_value=identity), \
              patch.object(run_demo.run_track1, "run", return_value=output) as run:
             result = run_demo.main(["setup", "fabric", "--apply", "--confirm-tenant", AZURE])
         self.assertEqual(result, 0)
@@ -311,7 +399,7 @@ class RunDemoTests(unittest.TestCase):
             observed.update({key: os.environ[key] for key in (
                 "FABRIC_SQL_SERVER", "FABRIC_SQL_DATABASE", "AZURE_CONFIG_DIR",
             )})
-            return {"queryId": scenario}
+            return {"queryId": scenario, "status": "succeeded"}
 
         with (
             patch.object(run_demo.sys, "argv", ["live_demo", "--track", "fabric", "--scenario", "Q1"]),
@@ -384,6 +472,20 @@ class RunDemoTests(unittest.TestCase):
         report = json.loads(next(output_dir.glob("*/verification.json")).read_bytes())
         self.assertEqual(report["status"], "incomplete")
 
+    def test_legacy_track4_receipt_cannot_complete_whole_demo_even_with_success_status(self):
+        output_dir = self.root / "legacy-reports"
+        with patch.object(run_demo, "_m365_config"), patch.object(
+            run_demo, "_live_stage", side_effect=lambda module, *args: {
+                "status": "succeeded", **({"acceptanceEligible": False} if module == "run_track4_demo" else {}),
+            },
+        ):
+            self.assertEqual(run_demo.main([
+                "verify", "--include-native-workiq", "--output-dir", str(output_dir),
+            ]), 1)
+        report = json.loads(next(output_dir.glob("*/track4.json")).read_text())
+        self.assertEqual(report["status"], "blocked")
+        self.assertIn("Legacy direct", report["error"])
+
     def test_m365_requires_both_verified_booleans(self):
         result = SimpleNamespace(
             stdout='{"publicationVerified": true, "graphSearchSmokePassed": "false"}',
@@ -391,6 +493,55 @@ class RunDemoTests(unittest.TestCase):
         )
         with patch.object(run_demo.subprocess, "run", return_value=result):
             self.assertEqual(run_demo._live_stage("verify_m365", [], {})["status"], "incomplete")
+
+    def test_functional_results_need_teams_search_evidence_for_aggregate_success(self):
+        passed = {
+            "publicationVerified": True, "graphSearchSmokePassed": True, "verificationPassed": True,
+            "teamsMicrosoftSearch": {"status": "succeeded"},
+        }
+        for extra, expected in (({}, "succeeded"), ({"verificationPassed": False}, "incomplete"),
+                                ({"teamsMicrosoftSearch": {"status": "incomplete"}}, "incomplete")):
+            result = SimpleNamespace(stdout=json.dumps(passed | extra), returncode=0)
+            with patch.object(run_demo.subprocess, "run", return_value=result):
+                self.assertEqual(run_demo._live_stage("verify_m365", [], {})["status"], expected)
+
+    def test_integrated_verify_forwards_signin_and_isolates_query_credentials(self):
+        configured = {
+            "DYLD_LIBRARY_PATH": "/approved/openssl/lib", "GRAPH_ACCESS_TOKEN": "publisher",
+            "GRAPH_M365_QUERY_ACCESS_TOKEN": "query",
+        }
+        with (
+            patch.object(run_demo.sql_runtime, "environment", return_value=configured),
+            patch.object(run_demo, "_m365_config"),
+            patch.object(run_demo, "_live_stage", return_value={"status": "succeeded"}) as live,
+        ):
+            self.assertEqual(run_demo.main([
+                "verify", "--interactive", "--include-native-workiq",
+                "--output-dir", str(self.root / "interactive"),
+            ]), 0)
+        for invocation in live.call_args_list:
+            self.assertEqual(invocation.args[2]["DYLD_LIBRARY_PATH"], configured["DYLD_LIBRARY_PATH"])
+            if invocation.args[0] != "verify_m365":
+                self.assertNotIn("GRAPH_ACCESS_TOKEN", invocation.args[2])
+                self.assertNotIn("GRAPH_M365_QUERY_ACCESS_TOKEN", invocation.args[2])
+        self.assertIn("--interactive", live.call_args_list[1].args[1])
+        self.assertIn("--interactive", live.call_args_list[3].args[1])
+
+    def test_wizard_signin_notices_are_visible_while_json_failures_remain_in_reports(self):
+        error = {"status": "blocked", "error": "Publisher interactive sign-in failed."}
+        result = SimpleNamespace(stdout=json.dumps(error), stderr=None, returncode=1)
+        with patch.object(run_demo.subprocess, "run", return_value=result) as process, \
+                patch.object(run_demo.sys.stdin, "isatty", return_value=True):
+            report = run_demo._live_stage("verify_m365", ["--interactive"], {browser_auth.WIZARD_USER_SIGNIN: "1"})
+        self.assertEqual(process.call_args.kwargs["stdout"], run_demo.subprocess.PIPE)
+        self.assertNotIn("capture_output", process.call_args.kwargs)
+        self.assertNotIn("stderr", process.call_args.kwargs)
+        self.assertEqual(report["status"], "blocked")
+        self.assertEqual(report["result"], error)
+        with patch.object(run_demo.subprocess, "run", return_value=result) as process, \
+                patch.object(run_demo.sys.stdin, "isatty", return_value=False):
+            run_demo._live_stage("verify_m365", ["--interactive"], {})
+        self.assertTrue(process.call_args.kwargs["capture_output"])
 
     def test_post_login_run_prepares_and_verifies_in_dependency_order(self):
         self._configure_logins()
@@ -409,12 +560,11 @@ class RunDemoTests(unittest.TestCase):
             self.assertNotIn("WORKIQ_ADMIN_GRAPH_TOKEN", environ)
             if module == "verify_m365":
                 self.assertEqual(environ["GRAPH_ACCESS_TOKEN"], "approved-publisher-token")
-                self.assertEqual(parameters, ["--wait-for-index"])
+                self.assertEqual(parameters, ["--interactive", "--wait-for-index"])
             else:
                 self.assertNotIn("GRAPH_ACCESS_TOKEN", environ)
             if module == "run_track4_demo":
-                self.assertIn("--prepare-knowledge", parameters)
-                self.assertEqual(parameters[parameters.index("--confirm-tenant") + 1], AZURE)
+                self.assertNotIn("--prepare-knowledge", parameters)
                 self.assertNotIn("--preflight-only", parameters)
             return {"status": "succeeded"}
 
@@ -436,6 +586,27 @@ class RunDemoTests(unittest.TestCase):
         self.assertEqual(json.loads(report_path.read_text())["setup"]["track2"]["status"], "applied")
         self.assertNotIn("approved-publisher-token", report_path.read_text())
         self.assertEqual(report_path.stat().st_mode & 0o077, 0)
+
+    def test_single_tenant_run_keeps_four_tracks_and_independent_login_contexts(self):
+        caches = self._configure_logins()
+        self.env.write_text(self.env.read_text().replace(f"IQ_M365_TENANT_ID={M365}", f"IQ_M365_TENANT_ID={AZURE}"))
+        config = {"tenantId": AZURE, "publisherUpn": "publisher@example.com"}
+        run_demo.auth.TRACK2_CONFIG.write_text(json.dumps(config))
+        with patch.dict(os.environ, {"IQ_AZURE_TENANT_ID": AZURE, "IQ_M365_TENANT_ID": AZURE,
+                                    "IQ_M365_ACCOUNT": "publisher@example.com"}):
+            self.assertEqual(run_demo._m365_config(run_demo.auth.TRACK2_CONFIG), config)
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(run_demo, "_m365_config", return_value=config),
+            patch.object(run_demo, "_prepare_track", return_value=({"status": "reused"}, None)),
+            patch.object(run_demo, "_live_stage", return_value={"status": "succeeded"}) as live,
+        ):
+            self.assertEqual(run_demo.main(["run", "--apply", "--output-dir", str(self.root / "single-reports")]), 0)
+        self.assertEqual([seen.args[0] for seen in live.call_args_list], [
+            "verify_fabric", "verify_m365", "run_track3_daily_briefing", "run_track4_demo",
+        ])
+        self.assertNotIn("--prepare-knowledge", live.call_args.args[1])
+        self.assertEqual(len(set(caches)), 3)
 
     def test_workiq_audit_uses_the_dedicated_script_without_approval_or_writes(self):
         with (
@@ -545,7 +716,7 @@ class RunDemoTests(unittest.TestCase):
                 self.assertNotIn("WORKIQ_ADMIN_GRAPH_TOKEN", environ)
                 if module == "run_track4_demo":
                     self.assertEqual("--preflight-only" in parameters, status == "blocked")
-                    self.assertEqual("--prepare-knowledge" in parameters, status == "ready")
+                    self.assertNotIn("--prepare-knowledge", parameters)
                     return {"status": "ready" if status == "blocked" else "succeeded"}
                 return {"status": "succeeded"}
 
@@ -597,7 +768,7 @@ class RunDemoTests(unittest.TestCase):
         self.assertEqual(error.exception.code, 2)
         load_env.assert_not_called()
 
-    def test_m365_preparation_uses_existing_consent_and_reuses_completed_publication(self):
+    def test_m365_preparation_reuses_only_current_content_with_existing_consent(self):
         self._configure_logins()
         env_config.load_env()
         inputs = run_demo.auth.TRACK2_CONFIG
@@ -607,13 +778,16 @@ class RunDemoTests(unittest.TestCase):
         output = self.root / "publish-config.json"
         target = provision._build_publish_config(
             setup, "sp-drive", "od-drive", "team",
-            {name: name for name in provision.CHANNELS}, publisher_only=True,
+            {name: name for name in provision.CHANNELS},
         )
         items = publisher._catalog()
         receipts = {item["id"]: {"source": item["source"], "completed": True} for item in items}
         with (
             patch.object(provision, "PUBLISH_CONFIG_PATH", output),
-            patch.object(publisher, "_load_state", side_effect=[{"items": {}}, {"items": receipts}]),
+            patch.object(publisher, "_load_state", side_effect=[{"items": {}}, {
+                "items": receipts, "context": publisher._state_context(target),
+                "contentVersion": publisher.m365_content.VERSION,
+            }, {"items": receipts, "context": publisher._state_context(target)}]),
             patch.object(run_demo.check_demo, "_check_track2"),
             patch.object(run_demo.m365_auth, "publisher_token", return_value="token") as auth,
             patch.object(run_demo.m365_auth, "publisher_profile", return_value={"userPrincipalName": setup["publisherUpn"]}),
@@ -622,9 +796,11 @@ class RunDemoTests(unittest.TestCase):
         ):
             self.assertEqual(run_demo._prepare_m365(True)[0]["status"], "applied")
             self.assertEqual(run_demo._prepare_m365(True), ({"status": "reused"}, None))
+            with self.assertRaisesRegex(live_demo.LiveServiceError, "predate the corrected"):
+                run_demo._prepare_m365(True)
         auth.assert_called_once()
         self.assertEqual(auth.call_args.kwargs, {"interactive": True, "existing_consent": True})
-        resources.assert_called_once_with(setup, "token", publisher_only=True)
+        resources.assert_called_once_with(setup, "token")
         publish.assert_called_once_with(target, items, "token", setup["publisherUpn"])
         self.assertEqual(json.loads(output.read_text()), target)
 

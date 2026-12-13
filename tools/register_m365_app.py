@@ -1,4 +1,4 @@
-"""Register the Track2 publisher-only public client using Microsoft Graph."""
+"""Register the Track 2 public client using Microsoft Graph."""
 
 import argparse
 import json
@@ -22,13 +22,13 @@ DISPLAY_NAME = "IQ Workshop Provisioner"
 SCOPES = REQUIRED_SCOPES - {"User.ReadBasic.All"}
 FULL_DEMO_SCOPES = SCOPES | {
     "Mail.Send", "ChannelMessage.Send", "Sites.Read.All", "Files.Read.All",
-    "Mail.Read", "ChannelMessage.Read.All",
+    "Mail.Read", "ChannelMessage.Read.All", "Chat.Read",
 }
 LOOPBACK_REDIRECT = "http://localhost"
 LOCK_PATH = ROOT / "track2/entra-app-state.local.lock"
 
 
-def _az(*args):
+def _az(*args, expect_json=True):
     try:
         result = subprocess.run(
             ["az", *args, "-o", "json"], capture_output=True, text=True,
@@ -42,6 +42,8 @@ def _az(*args):
         ) from error
     if result.returncode:
         raise LiveServiceError(f"Azure CLI failed: {result.stderr.strip()[:1000]}")
+    if not expect_json:
+        return None
     try:
         return json.loads(result.stdout)
     except json.JSONDecodeError as error:
@@ -52,7 +54,7 @@ def _graph(method, url, body=None):
     args = ["rest", "--method", method, "--url", url]
     if body is not None:
         args.extend(["--body", json.dumps(body)])
-    return _az(*args)
+    return _az(*args, expect_json=method.casefold() != "patch")
 
 
 def _list_graph(url):
@@ -100,6 +102,26 @@ def _validate_app(app, expected):
     actual = {(item.get("id"), item.get("type")) for item in resources[0].get("resourceAccess", [])}
     if actual != wanted or not app.get("id") or not app.get("appId"):
         raise LiveServiceError("Existing app has unexpected permissions or missing IDs.")
+    if len(actual) != len(resources[0].get("resourceAccess", [])):
+        raise LiveServiceError("Existing app has duplicate permission declarations.")
+
+
+def review_full_demo_app(app, scope_ids):
+    expected = _app_body(scope_ids, full_demo=True)
+    resources = app.get("requiredResourceAccess")
+    if (not isinstance(resources, list) or len(resources) != 1 or not isinstance(resources[0], dict)
+            or not isinstance(resources[0].get("resourceAccess"), list)
+            or not all(isinstance(item, dict) for item in resources[0]["resourceAccess"])):
+        raise LiveServiceError("The existing Track 2 app has malformed API permissions.")
+    upgrade = not any(item.get("id") == scope_ids["Chat.Read"] for item in resources[0]["resourceAccess"])
+    validation = _app_body(scope_ids, full_demo=True)
+    if upgrade:
+        validation["requiredResourceAccess"][0]["resourceAccess"] = [
+            item for item in validation["requiredResourceAccess"][0]["resourceAccess"]
+            if item["id"] != scope_ids["Chat.Read"]
+        ]
+    _validate_app(app, validation)
+    return expected, upgrade
 
 
 def register(config, existing_object_id=None, full_demo=False):
@@ -145,14 +167,35 @@ def register(config, existing_object_id=None, full_demo=False):
             raise LiveServiceError("App ID does not match the saved state.")
         existing_object_id = state["applicationObjectId"]
     if existing_object_id:
-        app = _graph(
-            "get",
-            f"{GRAPH_API}/applications/{urllib.parse.quote(existing_object_id, safe='')}"
-            "?$select=id,appId,displayName,signInAudience,isFallbackPublicClient,publicClient,requiredResourceAccess",
-        )
-        _validate_app(app, body)
-        if state and state.get("clientId") != app["appId"]:
+        app_url = f"{GRAPH_API}/applications/{urllib.parse.quote(existing_object_id, safe='')}"
+        read_url = app_url + "?$select=id,appId,displayName,signInAudience,isFallbackPublicClient,publicClient,requiredResourceAccess"
+        app = _graph("get", read_url)
+        if app.get("id") != existing_object_id:
+            raise LiveServiceError("The existing application object ID does not match the requested app.")
+        if state and state.get("clientId") != app.get("appId"):
             raise LiveServiceError("Saved client ID does not match the existing app.")
+        if full_demo:
+            body, upgrade = review_full_demo_app(app, scope_ids)
+            if state and state.get("servicePrincipalId"):
+                sp_url = f"{GRAPH_API}/servicePrincipals/{urllib.parse.quote(state['servicePrincipalId'], safe='')}"
+                saved_sp = _graph("get", sp_url + "?$select=id,appId")
+                if (saved_sp.get("id") != state["servicePrincipalId"]
+                        or saved_sp.get("appId") != app["appId"]):
+                    raise LiveServiceError("Saved service principal does not match the existing app.")
+            if upgrade:
+                current = _graph("get", read_url)
+                if current != app:
+                    raise LiveServiceError("App configuration changed before the Chat.Read upgrade; no write was started.")
+                _graph("patch", app_url, {"requiredResourceAccess": body["requiredResourceAccess"]})
+                after = _graph("get", read_url)
+                _validate_app(after, body)
+                if after != app | {"requiredResourceAccess": body["requiredResourceAccess"]}:
+                    raise LiveServiceError("App upgrade verification failed; inspect the app before resuming.")
+                app = after
+                print("Added and verified the missing Chat.Read declaration; no consent was granted.",
+                      file=sys.stderr, flush=True)
+        else:
+            _validate_app(app, body)
     else:
         apps = _list_graph(
             f"{GRAPH_API}/applications?"
@@ -167,13 +210,16 @@ def register(config, existing_object_id=None, full_demo=False):
         app = _graph("post", f"{GRAPH_API}/applications", body)
         _validate_app(app, body)
 
+    previous_state = state
     state = {
+        **(previous_state or {}),
         "tenantId": config["tenantId"],
         "publisherUpn": config["publisherUpn"],
         "applicationObjectId": app["id"],
         "clientId": app["appId"],
     }
-    _save_json(STATE_PATH, state)
+    if previous_state is None:
+        _save_json(STATE_PATH, state)
     service_principals = _list_graph(
         f"{GRAPH_API}/servicePrincipals?"
         f"$filter=appId%20eq%20'{app['appId']}'&$select=id,appId"
@@ -185,6 +231,9 @@ def register(config, existing_object_id=None, full_demo=False):
     )
     if not sp.get("id") or sp.get("appId") != app["appId"]:
         raise LiveServiceError("Service principal did not match the registered app.")
+    if (previous_state and previous_state.get("servicePrincipalId")
+            and sp["id"] != previous_state["servicePrincipalId"]):
+        raise LiveServiceError("Service principal ID differs from saved state; existing bindings were preserved.")
     state["servicePrincipalId"] = sp["id"]
     _save_json(STATE_PATH, state)
     return state
@@ -218,7 +267,7 @@ def main():
     parser.add_argument("--confirm-tenant", help="Exact configured tenant ID.")
     parser.add_argument(
         "--full-demo", action="store_true",
-        help="Also configure publishing and search scopes and browser sign-in.",
+        help="Also configure publishing/search scopes and browser sign-in; upgrade an otherwise matching app missing Chat.Read.",
     )
     parser.add_argument(
         "--existing-app-object-id",
@@ -226,7 +275,7 @@ def main():
     )
     args = parser.parse_args()
     try:
-        config = _validate_config(json.loads(args.config.read_text(encoding="utf-8")), True)
+        config = _validate_config(json.loads(args.config.read_text(encoding="utf-8")))
         plan = {
             "tenantId": config["tenantId"],
             "publisher": config["publisherUpn"],
@@ -234,6 +283,8 @@ def main():
             "publicClient": True,
             "delegatedGraphPermissions": sorted(FULL_DEMO_SCOPES if args.full_demo else SCOPES),
             "adminConsent": "not granted by this script",
+            "existingAppUpgrade": "Only a missing Chat.Read declaration; unrelated app changes are rejected."
+            if args.full_demo else "none",
         }
         if not args.apply:
             print(json.dumps({"mode": "plan", "plan": plan}, indent=2))

@@ -4,24 +4,28 @@
 
 This document records the recommended architecture for connecting Fabric IQ, Work IQ, Web IQ, and Foundry IQ in the Track 4 demo. It distinguishes Microsoft Learn prerequisites from controls that this repository has implemented or verified.
 
+The [A/B split](SETUP.en.md#split-search-tenant) places Fabric, Azure AI Search, and its planner in B while web/final-answer models and M365 stay in A. Diagram groups represent services, not a requirement to put all models in the same tenant.
+
 ## Target architecture
 
 ```mermaid
 flowchart LR
-    U[Demo user] --> A[Track 4 runner and Responses API]
+    U[Demo user] --> C[Track 4 client]
+    C --> A["Remote Foundry Prompt Agent · pinned version"]
 
-    subgraph T1[Azure and Fabric tenant]
-        A --> S[Fabric SQL metrics]
-        A --> K1[Ontology knowledge base]
-        A --> K2[Work IQ knowledge base]
-        A --> G[Materialized GraphModel GQL]
-        A --> W[Foundry Web Search]
-        K1 --> F[Fabric IQ ontology]
+    subgraph T1["One administrator M365 tenant"]
+        A -->|"Server-side native MCP"| KB["Five-source Foundry IQ KB · Search Basic"]
+        KB --> S["SQL Fabric Data Agent → Lakehouse"]
+        KB --> G["Graph Fabric Data Agent → GraphModel"]
+        KB --> O[Fabric Ontology Knowledge Source]
+        KB --> W[Work IQ Knowledge Source]
+        KB --> E[Web Knowledge Source]
+        O --> F[Fabric IQ ontology]
+        W --> M["Microsoft 365 - AdilE"]
+        E --> P[Public web]
     end
-
-    subgraph T2[Separate Microsoft 365 tenant]
-        K2 --> M[Work IQ documents, mail, meetings, and Teams]
-    end
+    KB -->|"Native grounding"| A
+    A --> R["Response/call checks · evidence limitations → reviewable answer"]
 ```
 
 The target is a single answer that combines:
@@ -34,21 +38,23 @@ The target is a single answer that combines:
 
 Do not describe this as completed integration unless the knowledge sources, query activity, references, and source permissions have been verified end to end.
 
-## Current repository status
+## Implementation and environment-specific evidence (documentation reconciled 2026-12-03)
 
-| Capability | Current implementation | Verified status |
-| --- | --- | --- |
-| Fabric ontology and GraphModel | REST deployment and materialization | 14 node types and 18 edge types; 1,200 Product nodes and 2,003 Order-to-Customer edges in smoke checks |
-| Fabric SQL metrics | Lakehouse SQL endpoint, fixed Q1-Q5 | Track 1 compared all five SQL query results against the local reference; Track 4 uses the same fixed queries |
-| GraphModel GQL | Track 4 executes a fixed read-only relationship query for each scenario | Q1–Q5 returned five rows each against the existing GraphModel; the full five-source answer remains unverified |
-| Track 2 Microsoft 365 | Delegated Microsoft Graph Search and direct channel read-back | Verified all 60 published items and Q1–Q5; Teams Search and restricted-user denial not tested |
-| Public web search | Foundry Responses API `web_search` | Verified eight Track 3 public scenarios; the current five-source Track 4 answer was not run |
-| Foundry IQ knowledge bases | Staged Search, Work IQ app/federation, and knowledge-base setup; Track 4 calls two single-source knowledge bases | Search is not configured in the demo environment; applying the setup and retrieving from the knowledge bases have not been verified |
-| Native Fabric Ontology knowledge source | Track 4 requires an existing source and checks activity, references, workspace and Ontology IDs | Source and knowledge base must be configured; target-environment verification is pending |
-| Native Work IQ knowledge source | Track 4 implements separately authenticated, source-bound Work IQ retrieval | Source, authentication, and cross-tenant setup have not been verified in the target environment |
-| One Track 4 answer | Responses API synthesis requires SQL, Ontology, GQL, native Work IQ, and web evidence with citations | Five-source path is implemented but full scenario execution has not been verified |
+Historical service evidence belongs to the [2026-11-30 approved environment](VALIDATION.en.md#post-login-verification), not a new check of replacement B. The current environment has a selected actual B subscription, but still needs a capacity-backed shared workspace and Work IQ billing/consent prerequisites.
 
-The standalone Track 4 runner blocks synthesis if any of the five sources is missing. It calls knowledge bases directly; it does not create a remote agent. The older `tools.live_demo` Graph Search path remains separate. See the [all-track setup](../README.en.md#3-set-up-one-stage-at-a-time), [Track 4 contract](../track4/contracts.en.md), and [validated evidence](VALIDATION.en.md).
+| Capability | Implementation | Historical approved environment | Current replacement-B environment |
+| --- | --- | --- | --- |
+| Fabric Ontology and GraphModel | REST deployment/materialization | 14 node types, 18 edge types; 1,200 Products and 2,003 Order-to-Customer edges | Shared workspace not selected; revalidation pending |
+| Fabric SQL metrics | Fixed Q1–Q5 | Five SQL results matched reference values | Revalidation pending |
+| GraphModel GQL | Fixed per-scenario relationship queries | Five rows for each Q1–Q5 | Revalidation pending |
+| Track 2 Microsoft 365 | Graph Search, direct channel read-back, corrected publication | Historical 60 original items and Q1–Q5 verified; Teams Search index untested | A's historical publications preserved; current demo checks AdilE functionality only, without implementing/validating access control |
+| Public web search | Responses `web_search` | Eight Track 3 public scenarios passed | A models retained; not rerun in this correction pass |
+| Foundry IQ knowledge bases | Search/apps/federation/unified KB and legacy separated path | Approved Search Basic and historical Ontology KB creation/read-back verified | New single-tenant unified deployment/retrieval requires separate live verification |
+| Native Fabric Ontology | Activity/reference/workspace/Ontology ID checks | One native Q1 reference with data rows verified | Revalidation on new B pending |
+| Native Work IQ | Separate non-admin query identity | Authentication/five-source synthesis unexecuted | Activation/permissions/billing setup and verification pending |
+| One Track 4 answer | Five sources and their citations required | Full Q1–Q5 incomplete | Full Q1–Q5 incomplete |
+
+The table records historical environments. Current default code connects a Foundry Prompt Agent **directly to the KB's native MCP**; SQL/GQL join that KB through two Data Agent sources. No App Service or own MCP server is involved. The CLI never retrieves evidence. Missing records remain unverified: native grounding does not prove full tables/per-source activity, and Work IQ assertion forwarding is a separate live check. Neither old receipts nor local tests prove new deployment/retrieval. See [architecture/usage](../track4/README.en.md#foundry-agent-architecture-and-usage), [contract](../track4/contracts.en.md) and [evidence](VALIDATION.en.md).
 
 ## 1. Fabric IQ: business meaning and relationships
 
@@ -58,16 +64,16 @@ The Track 1 Lakehouse contains the 14 original workshop CSV-backed tables and an
 
 1. Register the Fabric ontology item as a **Fabric Ontology knowledge source** in Foundry IQ.
 2. Reference the knowledge source from a knowledge base.
-3. Call the knowledge base from Track 4; attaching it to a remote Foundry agent is a separate alternative.
-4. Keep the fixed SQL Q1-Q5 calculations for approved numeric metrics.
+3. Attach native KB MCP directly to the remote Prompt Agent through project managed identity, invoking as the approved user.
+4. Add the Lakehouse SQL Data Agent to the same KB. Without complete returned tables/execution records, immutable Q1–Q5 metric verification remains unverified.
 5. Use Ontology retrieval for business meanings and relationships.
-6. Execute the separate fixed, read-only GQL query and show the query and returned rows.
+6. Add the GraphModel Data Agent to the same KB and show the example template, rows and execution-trace limitation.
 
-Microsoft Learn distinguishes Ontology grounding from an explicit Graph query: Ontology retrieval activity shows that the knowledge source was used, but it does not prove a materialized GraphModel GQL query occurred. Track 4 records its direct GQL call separately.
+Ontology activity does not prove GraphModel GQL execution. Preflight checks the separate Graph Data Agent's source identity; native grounding alone does not prove structured rows/execution. A Data Agent query template is not the actual executed fixed GQL.
 
 ### Configuration boundaries
 
-- Foundry IQ and the Fabric workspace must be in the same Microsoft Entra tenant.
+- **Azure AI Search** hosting the Foundry IQ knowledge bases and the Fabric workspace must share a Microsoft Entra tenant. Web/final-answer models need not share it.
 - The signed-in identity needs Fabric read access and the appropriate Foundry IQ/Azure AI Search permissions.
 - Fabric Ontology knowledge sources are public preview and query the source directly rather than ingesting an index.
 - The Knowledge Source retrieval path uses the caller's access token for Fabric authorization.
@@ -80,9 +86,9 @@ Relevant documentation:
 - [Create a Fabric Ontology knowledge source](https://learn.microsoft.com/en-us/azure/search/agentic-knowledge-source-how-to-fabric-ontology)
 - [Fabric GraphModel Execute Query](https://learn.microsoft.com/en-us/rest/api/fabric/graphmodel/items/execute-query%28beta%29)
 
-## 2. Work IQ: workplace context across tenants
+## 2. Work IQ: workplace context in one or multiple tenants
 
-Track 2 is published in a separate Microsoft 365 tenant. Adding the Track 4 Azure identity to that tenant or assigning it an Azure role does not by itself make the Track 2 content searchable.
+Track 2 may share the Azure/Fabric tenant; existing separate-tenant configurations remain supported. Diagram groups represent service boundaries, not mandatory directory separation. Sharing a tenant or assigning Azure roles alone does not make Track 2 content searchable. The Azure operator, publisher, and admin may share a suitably authorized account, but the Work IQ query user remains a separate non-admin and all four login caches stay isolated.
 
 A native Work IQ knowledge source must be configured with:
 
@@ -122,7 +128,7 @@ Relevant documentation:
 
 ## 3. Web IQ: public external context
 
-Keep the existing Track 3 Foundry Web Search path for public status, service notices, and published guidance. Do not put internal customer, order, campaign, mailbox, Teams, or Graph identifiers into public search prompts.
+Unified Track 4 uses a native `web` Knowledge Source; Track 3 retains its separate Foundry Web Search path. Queries contain generic synthetic-demo topics and instruct the planner not to send retrieved enterprise content, identifiers or metrics to web search. Instructions are not service-enforced data-loss prevention; review policies before expanding to sensitive real data.
 
 For each public source, show:
 
@@ -135,25 +141,30 @@ A public payment-provider notice must not be presented as proof of the root caus
 
 ## 4. Foundry IQ: managed retrieval and synthesis
 
-The Track 4 runner retrieves from dedicated Foundry IQ Fabric Ontology and Work IQ knowledge bases, executes fixed Fabric SQL and GQL queries, and collects Web Search citations. It sends these five evidence classes to the Responses API, requiring source-bound activity and reference citations. Both native retrieval paths and the resulting combined answer still need verification against configured knowledge bases; previous synthesis runs covered SQL and web only.
+Approved `track4-agent` prepares the project/system identity, minimum roles, native connection and remote Prompt Agent under the existing answer account, binding SQL/Graph Data Agents, Ontology, Work IQ and Web to `FOUNDRY_IQ_AGENT_KNOWLEDGE_BASE`. Foundry executes native KB MCP directly and the same agent answers. The CLI never calls `tools.foundry_knowledge.retrieve`, direct SQL/GQL or a separate synthesis model. Agent Service supplies Search user context; separate Work IQ assertion support and source-level execution/metric validation remain unverified.
 
-SQL Q1–Q5 and read-only GQL are explicit pre-synthesis evidence. A knowledge base attached to an agent does not prove that an answer used a specific tool or graph traversal. Each dedicated knowledge base must contain only its selected source; adding Work IQ to the Ontology knowledge base blocks preflight.
+The KB must contain one `fabricOntology`, `workIQ` and `web` source plus two distinct `fabricDataAgent` sources. All five use `alwaysQuerySource`/`failOnError`, with source-name/activity/reference/Data Agent identity checks. Errors and missing evidence block; only the documented nonblocking document-size warning is retained and allowed. Web remains structured summarized grounding; SQL retains full metric reconciliation.
+
+Preserve the old three-source KB and prepare the five-source KB under a new name. `--legacy-direct` retains old execution only for diagnostics and is excluded from whole-demo acceptance. Local checks do not establish live success or repair existing Fabric capacity/Ontology failures. See the [native Data Agent source contract](https://learn.microsoft.com/azure/search/agentic-knowledge-source-how-to-fabric-data-agent) and [function tools](https://learn.microsoft.com/azure/foundry/agents/how-to/tools/function-calling).
 
 For validation, a Work IQ retrieval should show:
 
 - `activity.type == "workIQ"`;
 - a matching `knowledgeSourceName`;
 - `references.type == "workIQ"`;
-- cited source data and target links;
+- nonempty reference passages linked to successful activity; missing structured citation metadata alone is not failure;
+- `citationMetadataStatus` availability; validate supplied citations' filtering/safe HTTPS links without inferring citation flags from inline links;
 - the signed-in user's identity;
 - success or a source-specific 400, 206, or 502 failure.
+
+`[workiq-N]` identifies an excerpt of returned Work IQ text. Original-document verification and retrieval success are separate; the [structured citation example](https://learn.microsoft.com/azure/search/agentic-knowledge-source-how-to-work-iq#work-iq-specific-response-fields) is not enforced as mandatory for every valid response. See the [response contract](../track4/contracts.en.md) for classification details.
 
 ## 5. Implementation and verification sequence
 
 1. **Confirm prerequisites**
-   - Identify the Azure/Fabric tenant and separate Microsoft 365 tenant.
+   - In a single tenant, set Azure/Fabric and Microsoft 365 IDs to the same UUID; otherwise pin both configured tenants.
    - Confirm Preview eligibility, regional support, billing, licensing, consent, and the demo identities.
-   - Confirm the Foundry IQ service and Fabric workspace are in the same tenant.
+   - Confirm Azure AI Search hosting the Foundry IQ knowledge bases and the Fabric workspace share a tenant.
 
 2. **Create the Fabric knowledge source**
    - Select the existing ontology through OneLake catalog or the Azure AI Search REST/SDK path.
@@ -176,7 +187,7 @@ For validation, a Work IQ retrieval should show:
    - Confirm that missing evidence or a missing citation blocks standalone synthesis.
 
 5. **Run safety checks**
-   - Query as an authorized user and a restricted user.
+   - Query as the configured demo user.
    - Test expired, malformed, and missing user assertions.
    - Test source outages and partial knowledge-base responses.
    - Repeat Q1-Q5 calculations and citation checks.
